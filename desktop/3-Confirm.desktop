@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Fremont CEC · Keep after testing
+Name[zh]=Fremont CEC · 试用正常后长期启用
+Name[zh_CN]=Fremont CEC · 试用正常后长期启用
+Comment=Keep the tested patch enabled after reboots
+Comment[zh]=测试正常后确认保留补丁
+Comment[zh_CN]=测试正常后确认保留补丁
+Exec=/usr/bin/python3 -I -c "import os,sys; from pathlib import Path; k=sys.argv[1]; p=Path.from_uri(k) if k.startswith('file:') else Path(k); os.execv('/usr/bin/bash',['bash',str(p.resolve().with_name('launch.sh')),sys.argv[2]])" %k confirm
+Icon=emblem-ok
+Terminal=true
+StartupNotify=false
+Categories=System;

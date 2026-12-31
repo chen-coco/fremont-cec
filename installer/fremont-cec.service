@@ -1,0 +1,16 @@
+# fremont-cec-v1
+[Unit]
+Description=Fremont HDMI-CEC recovery module (pre-login only)
+After=local-fs.target systemd-udev-trigger.service
+Before=systemd-user-sessions.service display-manager.service
+ConditionPathExists=/var/lib/fremont-cec/armed
+ConditionKernelCommandLine=!fremont_cec.disable=1
+RefuseManualStart=yes
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash /var/lib/fremont-cec/manage boot
+TimeoutStartSec=35s
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Fremont CEC · Install for one boot
+Name[zh]=Fremont CEC · 安装并试用一次
+Name[zh_CN]=Fremont CEC · 安装并试用一次
+Comment=Schedule the patch for the next boot only
+Comment[zh]=仅在下次启动时试用补丁
+Comment[zh_CN]=仅在下次启动时试用补丁
+Exec=/usr/bin/python3 -I -c "import os,sys; from pathlib import Path; k=sys.argv[1]; p=Path.from_uri(k) if k.startswith('file:') else Path(k); os.execv('/usr/bin/bash',['bash',str(p.resolve().with_name('launch.sh')),sys.argv[2]])" %k install
+Icon=system-software-install
+Terminal=true
+StartupNotify=false
+Categories=System;
