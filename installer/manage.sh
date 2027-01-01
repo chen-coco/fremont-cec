@@ -1,22 +1,32 @@
 #!/usr/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Fremont HDMI-CEC recovery 1.1.0. Never writes /usr, firmware or initramfs.
+# Fremont HDMI-CEC 1.2.0. Never writes /usr, firmware or initramfs.
+# Corresponding sources and notices are in the matching v1.2.0 release.
+# https://github.com/chen-coco/fremont-cec/releases/tag/v1.2.0
 set -Eeuo pipefail
 export PATH=/usr/bin:/usr/sbin:/bin:/sbin
 unset CDPATH BASH_ENV ENV
 umask 077
 K=7.2.15-valve-stable3.9-3-1-neptune-72-g113d0e79f3b2
-VER=1.1.0-fremont
+VER=1.1.0-fremont-pa3
+SRC=F19BFA18AF920701380A105
 ORIG=025a6de2c062fd46d1901587e258454df303cc5db1e649313f4ee218dd42d024
 ORIG_SRC=BB4E55917AAF56D16A06438
 MODHASH=__KO_HASH__
+CECDHASH=__CECD_HASH__
+ORIG_CECD=637bf27d4167c540a79fde615faa9cc837bda97fc4cb1440b74ba1e48ae6ac9d
+ORIG_AUDIO=03cdc0c717b40c313eada7534c0657c7645038e28999f63d40edb67204a4c7e9
+ORIG_UNIT=02a7714501a4d6ae43e9c5e398168c8cffe80b8a9366d7ce52450808c779fa4d
 D=/var/lib/fremont-cec
+R=/run/fremont-cec
+USER_UNITS=/run/systemd/user
+PROFILE=$USER_UNITS/cecd.service.d/95-fremont-cec.conf
 UNIT=fremont-cec.service
 U=/etc/systemd/system/$UNIT
 LINK=/etc/systemd/system/multi-user.target.wants/$UNIT
 M=/sys/module/cros_ec_cec
 MOD=cros_ec_cec
-TAG=fremont-cec-v1
+TAG=fremont-cec-v1.2
 ui=en
 select_language() {
     local loc=${LC_ALL:-${LC_MESSAGES:-${LANGUAGE:-${LANG:-C}}}}
@@ -27,11 +37,12 @@ say() {
 }
 die() { say "Stopped. $1" "停止：$2" >&2; exit 1; }
 usage() {
-    say "Fremont HDMI-CEC 1.1.0 | SteamOS 3.9.10 | unsigned test module" \
-        "Fremont HDMI-CEC 1.1.0 | SteamOS 3.9.10 | 未签名的实验模块"
+    say "Fremont HDMI-CEC 1.2.0 | SteamOS 3.9.10 | unsigned pa3 module + CEC 1.4" \
+        "Fremont HDMI-CEC 1.2.0 | SteamOS 3.9.10 | 未签名 pa3 模块 + CEC 1.4"
     say "Usage  sudo bash $0 [--lang en|zh-CN] [action]" \
         "用法  sudo bash $0 [--lang en|zh-CN] [操作]"
-    say "check      Verify hardware, kernel and stock driver" "check      检查机型、内核与官方驱动"
+    say "check      Verify hardware, kernel and stock components" "check      检查机型、内核、官方驱动和 CEC 程序"
+    say "licenses   Print notices from install.sh without sudo" "licenses   用 install.sh 查看许可证，无需 sudo"
     say "install    Install for one boot, then reboot" "install    安排下次开机试用一次，完成后请重启"
     say "status     Show current and next boot state" "status     查看当前和下次启动状态"
     say "confirm    Keep a tested trial across reboots" "confirm    确认保留已试用的补丁"
@@ -39,7 +50,7 @@ usage() {
     say "rollback   Disable and reboot to stock, keeping files" "rollback   停用并保留文件，重启后使用官方驱动"
     say "uninstall  Remove package files, then reboot" "uninstall  卸载本包，完成后请重启"
     say "An unconfirmed trial returns to stock on the following reboot." \
-        "试用后不执行 confirm，再重启一次将使用官方驱动。"
+        "试用后不执行 confirm，再重启一次将使用官方驱动和 cecd。"
 }
 readval() { if [[ -r $1 ]]; then cat "$1"; fi; }
 checkhash() { local actual; actual=$(sha256sum -- "$1") || return 1; [[ ${actual%% *} == "$2" ]]; }
@@ -47,7 +58,7 @@ owned() {
     [[ -d $D && ! -L $D && $(stat -c '%u:%a' "$D") == 0:700 &&
        $(readval "$D/owner") == "$TAG" ]]
 }
-mine() { [[ $(readval "$M/version") == "$VER" ]]; }
+mine() { [[ $(readval "$M/version") == "$VER" && $(readval "$M/srcversion") == "$SRC" ]]; }
 original() { [[ $(readval "$M/srcversion") == "$ORIG_SRC" ]] && ! mine; }
 bound() {
     local node
@@ -73,7 +84,7 @@ check_host() {
     [[ $(readval /sys/class/dmi/id/sys_vendor) == Valve &&
        $(readval /sys/class/dmi/id/product_name) == Fremont ]] || die "This driver requires Valve Fremont." "仅匹配 Valve Fremont。"
     [[ -d /run/systemd/system ]] || die "SteamOS must be running systemd." "需要由 systemd 启动的 SteamOS。"
-    for cap in modinfo modprobe insmod rmmod sha256sum base64 flock sync systemctl mktemp install stat readlink grep; do
+    for cap in modinfo modprobe insmod rmmod sha256sum base64 xz flock sync systemctl mktemp install stat readlink grep pgrep; do
         command -v "$cap" >/dev/null || die "Missing tool $cap." "缺少 $cap"
     done
     [[ $(readval /proc/sys/kernel/modules_disabled) == 0 ]] || die "The kernel has disabled module loading." "内核禁止加载模块。"
@@ -90,14 +101,64 @@ check_host() {
     [[ "$f" -ef "/usr/lib/modules/$K/kernel/drivers/media/cec/platform/cros-ec/cros-ec-cec.ko.zst" ]] ||
         die "Unexpected stock module location or another replacement is installed." "原驱动路径异常或已有其他替代驱动。"
     checkhash "$f" "$ORIG" || die "Stock driver checksum differs from the target SteamOS 3.9.10 package." "原驱动文件与 3.9.10 稳定包不符。"
-    say "Hardware and stock driver verified." "机型及原驱动校验通过。"
+    checkhash /usr/bin/cecd "$ORIG_CECD" &&
+        checkhash /usr/bin/cec-audio-control "$ORIG_AUDIO" &&
+        checkhash /usr/lib/systemd/user/cecd.service "$ORIG_UNIT" ||
+        die "Stock CEC programs or user unit differ from the tested build." "原厂 CEC 程序或用户服务与测试版本不符。"
+    say "Hardware, driver and stock CEC software verified." "机型、原厂驱动和 CEC 程序校验通过。"
 }
-check_ko() {
-    checkhash "$1" "$MODHASH" || die "Patch module checksum mismatch." "补丁模块校验不通过。"
-    [[ $(modinfo -F name "$1") == "$MOD" &&
-       $(modinfo -F version "$1") == "$VER" &&
-       $(modinfo -F vermagic "$1") == "$(modinfo -F vermagic "$MOD")" ]] ||
-        die "Module name, version or vermagic mismatch." "模块名称、版本或 vermagic 不符。"
+check_payload() {
+    local ko=$1/cros-ec-cec.ko
+    checkhash "$ko" "$MODHASH" || die "Patch module checksum mismatch." "补丁模块校验不通过。"
+    checkhash "$1/cecd" "$CECDHASH" || die "CEC 1.4 daemon checksum mismatch." "精简版 cecd 校验不通过。"
+    [[ $(modinfo -F name "$ko") == "$MOD" &&
+       $(modinfo -F version "$ko") == "$VER" &&
+       $(modinfo -F srcversion "$ko") == "$SRC" &&
+       $(modinfo -F vermagic "$ko") == "$(modinfo -F vermagic "$MOD")" ]] ||
+        die "Module name, version, srcversion or vermagic mismatch." "模块名称、版本、srcversion 或 vermagic 不符。"
+}
+# Install only in /run after the module binds, before the user manager starts.
+# A normal reboot discards both files even if the boot service is skipped.
+profile_text() {
+    printf '%s\n' '[Service]' 'ExecStart=' "ExecStart=$R/cecd -e"
+}
+check_profile_paths() {
+    local dir f
+    for dir in /etc/systemd/user /etc/xdg/systemd/user "$USER_UNITS" /usr/lib/systemd/user; do
+        for f in "$dir/cecd.service" "$dir"/cecd.service.d/*.conf; do
+            [[ $f != /usr/lib/systemd/user/cecd.service && $f != "$PROFILE" ]] || continue
+            [[ ! -e $f && ! -L $f ]] ||
+                die "Another cecd override exists at $f." "检测到其他 cecd 配置 $f。"
+        done
+    done
+}
+prepare_runtime() {
+    local dir
+    [[ ! -e $PROFILE && ! -L $PROFILE ]] || die "Runtime profile already exists." "本次启动已有同名运行时配置。"
+    for dir in "$USER_UNITS" "$USER_UNITS/cecd.service.d"; do
+        if [[ ! -e $dir ]]; then mkdir -m 0755 -- "$dir"; fi
+        [[ -d $dir && ! -L $dir && $(stat -c '%u:%a' "$dir") == 0:755 ]] ||
+            die "Unexpected runtime unit directory $dir." "运行时服务目录权限异常 $dir。"
+    done
+    mkdir -m 0755 -- "$R"
+    runtime_created=1
+    install -m 0755 "$D/cecd" "$R/cecd"
+    [[ -x $R/cecd ]] && checkhash "$R/cecd" "$CECDHASH" ||
+        die "Cannot run the verified daemon from /run." "无法从 /run 运行已校验的 cecd。"
+    profile_text > "$R/override.conf"
+    chmod 0644 "$R/override.conf"
+}
+profile_ok() {
+    [[ -x $R/cecd && -f $PROFILE && $(readval "$PROFILE") == "$(profile_text)" ]] &&
+        checkhash "$R/cecd" "$CECDHASH"
+}
+daemon_running() {
+    local pid found=0
+    while read -r pid; do
+        [[ /proc/$pid/exe -ef "$R/cecd" ]] || return 1
+        found=1
+    done < <(pgrep -x cecd)
+    ((found))
 }
 managed_unit() {
     [[ ! -L $U && -f $U ]] && grep -qxF "# $TAG" "$U"
@@ -121,10 +182,17 @@ stage=
 newdir=0
 newunit=0
 restore=0
+runtime_created=0
+profile_created=0
 on_exit() {
     local rc=$?
     trap - EXIT INT TERM HUP
     set +e
+    if ((profile_created)); then rm -f -- "$PROFILE"; fi
+    if ((runtime_created)); then
+        rm -f -- "$R/cecd" "$R/override.conf"
+        rmdir -- "$R" 2>/dev/null
+    fi
     if ((restore)); then
         say "The patch did not load or bind. Trying to restore the stock driver." "补丁未完成加载或绑定，正在恢复原驱动。" >&2
         if mine; then rmmod "$MOD"; fi
@@ -136,7 +204,7 @@ on_exit() {
         fi
     fi
     if [[ -n $stage ]]; then
-        rm -f -- "$stage"/{owner,manage,cros-ec-cec.ko,service}
+        rm -f -- "$stage"/{owner,manage,cros-ec-cec.ko,cecd,service}
         rmdir -- "$stage" 2>/dev/null
     fi
     if ((newdir)); then
@@ -146,27 +214,36 @@ on_exit() {
             rm -f -- "$U"
             systemctl daemon-reload
         fi
-        rm -f -- "$D"/{owner,manage,cros-ec-cec.ko,service}
+        rm -f -- "$D"/{owner,manage,cros-ec-cec.ko,cecd,service}
         rmdir -- "$D" 2>/dev/null
     fi
     exit "$rc"
 }
 trial() {
     check_host
+    check_profile_paths
     owned || die "Invalid installation directory." "安装目录校验失败。"
     own_links
     managed_unit || die "Service file missing." "服务文件缺失。"
-    check_ko "$D/cros-ec-cec.ko"
+    check_payload "$D"
     systemctl enable "$UNIT" || die "Could not enable the service." "无法启用开机服务。"
     arm trial
     say "One trial is scheduled for the next boot. Reboot normally." "已安排下次启动试用一次。请正常重启。"
-    say "After testing, run sudo bash $D/manage confirm to keep it. Otherwise reboot again to return to the stock driver." "试用正常后运行 sudo bash $D/manage confirm 。未确认时再次重启自动回到原驱动。"
+    say "Test menu keys and volume, then run sudo bash $D/manage confirm to keep both. Otherwise reboot again for stock." "试用菜单方向键和音量，正常后运行 sudo bash $D/manage confirm 。未确认时再重启自动恢复原厂驱动和 cecd。"
 }
 install_pack() {
+    local existing=''
     check_host
+    check_profile_paths
+    if [[ ! -L $D && -f $D/owner && ! -L $D/owner ]]; then
+        existing=$(readval "$D/owner")
+    fi
+    if [[ $existing == fremont-cec-v* && $existing != "$TAG" ]]; then
+        die "Another Fremont CEC version is installed. Use its original uninstaller, reboot to stock and retry. Rollback alone retains the files." "检测到其他版本的 Fremont CEC。请用原版本的卸载方式移除，重启恢复原厂后再安装。仅回滚会保留文件。"
+    fi
     if owned; then
-        checkhash "$D/cros-ec-cec.ko" "$MODHASH" ||
-            die "Different build or invalid module. Nothing overwritten. Uninstall the old version, reboot into the stock driver and try again." "已有其他版本或模块校验异常，未覆盖。升级前先用原安装包卸载，重启恢复官方驱动后再安装。"
+        checkhash "$D/cros-ec-cec.ko" "$MODHASH" && checkhash "$D/cecd" "$CECDHASH" ||
+            die "Different build or invalid files. Nothing overwritten. Use the original uninstaller, reboot to stock and retry." "已有其他版本或文件校验异常，未覆盖。升级前先用原安装包卸载，重启恢复原厂后再安装。"
         [[ ! -e $D/armed ]] || die "A trial is already scheduled or persistent mode is enabled. Use status to inspect it." "已安排试用或已启用。可用 status 查看。"
         trial
         return
@@ -179,9 +256,9 @@ install_pack() {
     stage=$(mktemp -d /var/lib/.fremont-cec.XXXXXXXX)
     printf '%s\n' "$TAG" > "$stage/owner"
     unpack_payload "$stage"
-    check_ko "$stage/cros-ec-cec.ko"
+    check_payload "$stage"
     chmod 700 "$stage/manage"
-    chmod 600 "$stage/cros-ec-cec.ko"
+    chmod 600 "$stage/cros-ec-cec.ko" "$stage/cecd"
     mv -T "$stage" "$D"
     stage=
     newdir=1
@@ -201,24 +278,34 @@ boot() {
     sync -f "$D"
     [[ $mode == trial || $mode == persistent ]] || die "Invalid boot mode." "启动状态无效。"
     check_host
-    check_ko "$D/cros-ec-cec.ko"
+    check_profile_paths
+    check_payload "$D"
     if systemctl is-active --quiet systemd-user-sessions.service; then
         die "User sessions are already open. Refusing a live switch." "用户会话已开放，拒绝热切换。"
     fi
     if [[ ! -d $M ]]; then modprobe "$MOD"; fi
     ready original || die "The stock driver did not finish binding. Skipping the switch." "原驱动尚未完成设备绑定，本次不切换。"
     [[ $(readval "$M/refcnt") == 0 ]] || die "CEC device in use. Skipping the switch." "设备已被占用，本次不切换。"
+    prepare_runtime
     restore=1
     rmmod "$MOD" || die "Stock driver busy. No forced unload attempted." "原驱动正被使用，未强制卸载。"
     insmod "$D/cros-ec-cec.ko" || die "Failed to load the patch." "加载补丁失败。"
     ready mine || die "The patch did not bind to the CEC device." "补丁未绑定 CEC 设备。"
+    # Publish the complete drop-in without overwriting an existing file.
+    ln -T "$R/override.conf" "$PROFILE"
+    profile_created=1
+    rm -- "$R/override.conf"
+    profile_ok || die "Runtime daemon setup failed." "运行时 cecd 配置校验失败。"
     cat /proc/sys/kernel/random/boot_id > "$D/last-good"
     if [[ $mode == persistent ]]; then arm persistent; fi
     restore=0
-    say "Fremont CEC $VER loaded and bound in $mode mode." "Fremont CEC $VER 已加载并绑定，模式 $mode。"
+    runtime_created=0
+    profile_created=0
+    say "Fremont CEC $VER bound in $mode mode. CEC 1.4 is staged for login." "Fremont CEC $VER 已绑定，模式 $mode。登录时将启用 CEC 1.4。"
 }
 confirm() {
     check_host
+    check_profile_paths
     if ! owned || ! managed_unit || ! mine || ! bound; then
         die "Patch missing or not bound on this boot." "本次未加载补丁或未绑定设备。"
     fi
@@ -226,10 +313,12 @@ confirm() {
        $(readval "$D/last-good") == "$(readval /proc/sys/kernel/random/boot_id)" ]] ||
         die "Install a trial and reboot first." "请先按 install 试用并重启。"
     own_links
-    check_ko "$D/cros-ec-cec.ko"
+    check_payload "$D"
+    profile_ok && daemon_running ||
+        die "The packaged cecd must be running. Check Steam CEC settings and user overrides." "未检测到本包的 cecd 正在运行。请检查 Steam 的 CEC 设置和个人服务覆盖。"
     systemctl enable "$UNIT" || die "Could not enable the service." "无法启用开机服务。"
     arm persistent
-    say "Confirmed. Future boots will still check the hardware, kernel and module." "已确认。后续启动仍会核对机型、内核及模块。"
+    say "Confirmed. Future boots will recheck the driver and CEC software." "已确认。后续启动仍会核对驱动和 CEC 程序。"
 }
 revert() {
     if [[ ! -e $D && ! -L $D && ! -e $U && ! -L $U && ! -e $LINK && ! -L $LINK ]]; then
@@ -241,14 +330,14 @@ revert() {
     rm -f -- "$D/armed" "$D/new-state" "$D/last-good"
     if [[ -L $LINK ]]; then rm -f -- "$LINK"; fi
     if [[ $1 == uninstall ]]; then
-        rm -f -- "$U" "$D/manage" "$D/service" "$D/cros-ec-cec.ko" "$D/owner" "$D/consumed"
+        rm -f -- "$U" "$D/manage" "$D/service" "$D/cros-ec-cec.ko" "$D/cecd" "$D/owner" "$D/consumed"
         rmdir -- "$D" || say "Other files in this directory were preserved." "保留目录中的非本包文件。"
         say "Package uninstalled." "已卸载本包。"
     else
         say "Patch disabled. Files retained for a future trial." "已停用补丁，保留文件供重新试用。"
     fi
     systemctl daemon-reload
-    say "Stock files are unchanged. Reboot normally to restore the stock driver." "原文件未被修改。请正常重启以恢复原驱动。"
+    say "Stock files are unchanged. Reboot normally to restore the stock driver and cecd." "原文件未被修改。请正常重启以恢复原厂驱动和 cecd。"
 }
 status() {
     local running
@@ -258,11 +347,18 @@ status() {
     elif original; then say "Current driver  3.9.10 stock" "当前驱动  3.9.10 官方版本"
     else say "Current driver  not loaded or another version" "当前驱动  未加载或其他版本"; fi
     if bound; then say "CEC device bound" "CEC 设备已绑定"; else say "No CEC binding detected" "未检测到 CEC 绑定"; fi
+    if profile_ok && daemon_running; then
+        say "Packaged cecd running  CEC 1.4, no vendor ID" "本包 cecd 运行中  CEC 1.4，无厂商 ID"
+    elif profile_ok; then
+        say "CEC 1.4 staged, packaged cecd not verified running" "已配置 CEC 1.4，尚未确认本包 cecd 正在运行"
+    else
+        say "No verified CEC 1.4 runtime profile" "未检测到本包的 CEC 1.4 运行时配置"
+    fi
     if owned; then
         case $(readval "$D/armed") in
             trial) say "Next boot  one trial" "下次启动  试用一次";;
             persistent) say "Next boot  patch after checks" "下次启动  校验后启用补丁";;
-            *) say "Next boot  stock driver" "下次启动  原驱动";;
+            *) say "Next boot  stock driver and cecd" "下次启动  原厂驱动和 cecd";;
         esac
     else say "Package not installed." "本包未安装"; fi
 }
@@ -288,7 +384,7 @@ main() {
                     *) die "Use --lang en or --lang zh-CN." "请使用 --lang en 或 --lang zh-CN。";;
                 esac
                 ;;
-            check|install|status|confirm|trial|rollback|uninstall|boot|help|--help|-h)
+            check|install|status|confirm|trial|rollback|uninstall|licenses|boot|help|--help|-h)
                 [[ -z $action ]] || die "Provide exactly one action." "一次只能指定一个操作。"
                 action=$arg
                 ;;
@@ -300,6 +396,9 @@ main() {
     fi
     case "$action" in
         help|--help|-h) usage; return 0;;
+        licenses)
+            declare -F show_licenses >/dev/null || die "Run bash ./install.sh licenses" "请执行 bash ./install.sh licenses"
+            show_licenses; return 0;;
         install) declare -F unpack_payload >/dev/null ||
             die "Use install.sh to install, or trial to re-enable." "请通过 install.sh 安装，或用 trial 重新试用。";;
     esac
@@ -309,7 +408,7 @@ main() {
     trap on_exit EXIT
     trap 'exit 130' INT TERM HUP
     case "$action" in
-        check) check_host;;
+        check) check_host; check_profile_paths;;
         status) status;;
         install)
             say "Unsigned experimental module. Stock files stay in place. Reboot to start the trial." \

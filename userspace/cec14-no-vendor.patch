@@ -1,0 +1,13 @@
+--- a/linux-cec/src/device.rs
++++ b/linux-cec/src/device.rs
+@@ -565,6 +565,10 @@
+             self.clear_logical_addresses()?;
+         }
+ 
++        if log_addrs == [LogicalAddressType::Playback] {
++            self.internal_log_addrs.cec_version = linux_cec_sys::constants::CEC_OP_CEC_VERSION_1_4;
++            self.internal_log_addrs.vendor_id = SysVendorId::default();
++        }
+         self.internal_log_addrs.num_log_addrs = log_addrs.len().try_into().unwrap();
+         unsafe {
+             adapter_set_logical_addresses(self.file.as_raw_fd(), &mut self.internal_log_addrs)?;

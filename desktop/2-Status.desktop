@@ -4,9 +4,9 @@ Version=1.0
 Name=Fremont CEC · Check status
 Name[zh]=Fremont CEC · 查看状态
 Name[zh_CN]=Fremont CEC · 查看状态
-Comment=Show the active driver and the next boot mode
-Comment[zh]=查看当前驱动和下次开机状态
-Comment[zh_CN]=查看当前驱动和下次开机状态
+Comment=Show the active driver, cecd and the next boot mode
+Comment[zh]=查看当前驱动、cecd 和下次开机状态
+Comment[zh_CN]=查看当前驱动、cecd 和下次开机状态
 Exec=/usr/bin/python3 -I -c "import os,sys; from pathlib import Path; k=sys.argv[1]; p=Path.from_uri(k) if k.startswith('file:') else Path(k); os.execv('/usr/bin/bash',['bash',str(p.resolve().with_name('launch.sh')),sys.argv[2]])" %k status
 Icon=dialog-information
 Terminal=true

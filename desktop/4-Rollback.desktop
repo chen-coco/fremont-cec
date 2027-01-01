@@ -4,9 +4,9 @@ Version=1.0
 Name=Fremont CEC · Roll back
 Name[zh]=Fremont CEC · 回滚
 Name[zh_CN]=Fremont CEC · 回滚
-Comment=Use the stock driver on the next boot and keep the patch files
-Comment[zh]=下次启动使用官方驱动，保留补丁文件
-Comment[zh_CN]=下次启动使用官方驱动，保留补丁文件
+Comment=Use the stock driver and cecd on the next boot and keep the patch files
+Comment[zh]=下次启动使用原厂驱动和 cecd，保留补丁文件
+Comment[zh_CN]=下次启动使用原厂驱动和 cecd，保留补丁文件
 Exec=/usr/bin/python3 -I -c "import os,sys; from pathlib import Path; k=sys.argv[1]; p=Path.from_uri(k) if k.startswith('file:') else Path(k); os.execv('/usr/bin/bash',['bash',str(p.resolve().with_name('launch.sh')),sys.argv[2]])" %k rollback
 Icon=edit-undo
 Terminal=true

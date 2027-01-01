@@ -1,108 +1,169 @@
-# Fremont HDMI-CEC
+# Fremont HDMI-CEC v1.2.0
 
 **English** · [简体中文](README.zh-CN.md)
 
-An experimental Linux driver for the Valve Steam Machine (Fremont). It helps the next HDMI-CEC command get through after the embedded controller (EC) stops reporting transmit results. The original timeout remains visible.
+An experimental HDMI-CEC compatibility package for the **Valve Steam Machine (Fremont)**. Try it if your TV remote stops moving the Steam menu after boot, Steam loses control of your sound system or connecting the machine disrupts TV-to-ARC volume control. Check the exact hardware and kernel first.
 
-**[Desktop ZIP](https://github.com/chen-coco/fremont-cec/releases/download/v1.1.0/Fremont-CEC-3.9.10-v1.1.0.zip)** · [Offline installer](https://github.com/chen-coco/fremont-cec/releases/download/v1.1.0/install.sh) · [Module only](https://github.com/chen-coco/fremont-cec/releases/download/v1.1.0/cros-ec-cec.ko) · [Release notes](https://github.com/chen-coco/fremont-cec/releases/tag/v1.1.0) · [Source](src/) · [License](COPYING)
+**[Download desktop ZIP](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/Fremont-CEC-3.9.10-v1.2.0.zip)** · [Single offline installer](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/install.sh) · [Asset checksums](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/SHA256SUMS.txt) · [Release notes](https://github.com/chen-coco/fremont-cec/releases/tag/v1.2.0)
 
-[Desktop and script installation](#install) · [Manual commands](#manual) · [Rebuild for a different kernel](#rebuild)
+[Upgrade from an older version](#upgrade) · [Install and roll back](#install) · [Hardware comparison](#results) · [Diagnostics](#diagnostics) · [Driver only](#manual) · [Kernel build](#rebuild) · [cecd source and build](userspace/README.md)
 
 > [!WARNING]
-> This unsigned third-party module was tested in QEMU with an emulated EC. No physical Steam Machine has been verified. Keep the stock module and existing security policies. Never force a module to load. The prebuilt binary targets **one exact kernel** listed below.
+> This third-party package includes an unsigned kernel module. Reboot and remote-control tests used one TV and audio setup. **A stalled ARC connection may still require reconnecting the audio device.** Keep existing security policies and never force a module to load. After one trial, reboot again without confirming to return to the stock driver and `cecd`.
 
-## Compatibility and checksums
+## What changed
 
-| Item | Target for this binary |
+| Component | Behavior |
 | --- | --- |
-| Device | Valve Fremont, x86-64, one CEC port |
-| SteamOS build | 3.9.10 |
-| Exact kernel release | `7.2.15-valve-stable3.9-3-1-neptune-72-g113d0e79f3b2` |
-| Module | `cros_ec_cec` · `1.1.0-fremont` · 60,688 bytes |
-| Stock `cros-ec-cec.ko.zst` SHA-256 | `025a6de2c062fd46d1901587e258454df303cc5db1e649313f4ee218dd42d024` |
+| [pa3 kernel driver](src/fremont.h) | On single-port Fremont hardware, the driver shares HDMI physical-address notifications with the AMD GPU. It guards address self-polls, limits waits for short queries and slows down transmission after repeated faults. |
+| [Minimal cecd patch](userspace/cec14-no-vendor.patch) | Based on Valve `0.3.0-2`. When registering one playback device, it declares **CEC 1.4** and sets `CEC_VENDOR_ID_NONE` to suppress the vendor ID broadcast at registration. |
+| Other software | Stock `cec-audio-control` and SteamOS manager. The device name, address selection, menu handling and discovery follow upstream behavior. No resident helper, extra userspace retries, delayed startup script or audio preference changes. |
 
-The downloaded **uncompressed** module must have this SHA-256.
+CEC 1.4 describes the control protocol. The patch leaves HDMI video modes, bandwidth, resolution, refresh rate and audio formats alone. **The standalone `.ko` provides only the driver.** Use the desktop ZIP or offline script for the tested combination.
 
-```text
-c9d69143260275dda7e27605d749844596020da20dd1dfbf6dfa98df1bc5b8af
+## Compatibility
+
+| Item | Release target |
+| --- | --- |
+| Hardware | Valve Fremont, x86-64, single CEC port |
+| SteamOS | 3.9.10, tested on build `20261217.1` |
+| Full kernel release | `7.2.15-valve-stable3.9-3-1-neptune-72-g113d0e79f3b2` |
+| Driver | `1.1.0-fremont-pa3`, `srcversion F19BFA18AF920701380A105` |
+| Daemon | `cecd 0.3.0` with `-e` |
+
+`v1.2.0` is the package version. Both binaries retain their tested version strings. The installer checks the hardware, kernel, stock module, `cecd`, audio executable and systemd user unit. If a SteamOS update changes those files, keep the updated stock components while compatibility is reviewed.
+
+<a id="upgrade"></a>
+
+## Upgrade from an older version
+
+First installation? Go straight to [Installation and rollback](#install). Otherwise, keep the old package and follow the steps for **how you installed it**. Check both the driver and `cecd` if you customized both.
+
+**1. Disable and remove the previous installation.**
+
+| Previous installation | What to do before upgrading |
+| --- | --- |
+| Desktop ZIP or offline script | Use the **old package's** `desktop/5-Uninstall.desktop` or `uninstall.sh` if available. If you have an installed manager, the command below is another option. Choose one method. |
+| Temporary `.ko` loaded with `insmod` | If you never configured startup loading, save your work and reboot. You can leave the live module alone. |
+| Custom boot loading or an on-disk driver replacement | Follow the original installation guide to undo the startup changes and restore the stock files. Avoid running two loaders. |
+| Custom `cecd` or helper services | Use `systemctl --user cat cecd.service` to identify overrides belonging to the previous patch. Back up and undo those changes and helper services using the original instructions. Keep unrelated settings. |
+
+If your old version installed `/var/lib/fremont-cec/manage`, you can uninstall it with the following command. **Rollback alone keeps files and is insufficient for an upgrade.** If the manager is absent, use the applicable instructions above. Avoid using a newer uninstaller to remove an unknown installation.
+
+```bash
+sudo bash /var/lib/fremont-cec/manage uninstall
 ```
 
-Run `sha256sum -c SHA256SUMS` inside the full repository or extracted desktop bundle to verify scripts, module, sources and documentation. The separate `SHA256SUMS.txt` on the Release page covers the downloadable assets. Checksums verify file consistency. This release is unsigned.
+**2. Reboot normally and verify the stock components.** Run these read-only checks in a terminal on the target desktop.
+
+```bash
+cat /sys/module/cros_ec_cec/srcversion
+ls -l /dev/cec*
+systemctl --user show cecd.service -p ExecStart -p DropInPaths
+```
+
+On the kernel listed above, expect stock source version `BB4E55917AAF56D16A06438` and a CEC device. `ExecStart` should point to `/usr/bin/cecd -e` and `DropInPaths` should be clear of old patch files. Resolve any remaining overrides before continuing.
+
+**3. Install the new package and reboot again.** Follow the [installation instructions](#install) to verify and install the ZIP or single script. Check status, TV navigation, sound and Steam volume before confirming. A further reboot without confirmation returns you to stock. To reinstall a previous release, uninstall this one, reboot and use the saved package.
 
 <a id="install"></a>
 
-## Install with automatic rollback
+## Installation and rollback
 
-Use Desktop Mode on Valve Fremont. The installer needs a working `sudo` password. No network access, compilation or change to SteamOS read-only protection is required. If an older package is installed, run `sudo bash /var/lib/fremont-cec/manage uninstall` using its own manager, reboot and verify that the stock driver binds before installing this version.
+### Before you start
 
-### Option A · Desktop shortcuts
+- Use Desktop Mode with your SteamOS account's `sudo` password. Check that HDMI-CEC is enabled on the TV and in Steam. Installation works offline and preserves the read-only system image.
+- If you have an existing patch, first [remove the old version and verify the reboot](#upgrade). The installer refuses to overwrite a different installed version.
+- Download [SHA256SUMS.txt](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/SHA256SUMS.txt) next to your chosen asset. Run `sha256sum --ignore-missing -c SHA256SUMS.txt` and verify that the downloaded filename shows `OK`. Inside the extracted ZIP you can also run `sha256sum -c SHA256SUMS`. These hashes check file integrity. The release has no digital signature.
 
-1. Download the **Desktop ZIP** above and extract it completely. Keep the directory structure. Open the `desktop/` folder in Dolphin.
-2. Launch **1-Install.desktop** and authenticate when prompted. Save your work and reboot normally. The first boot is a trial.
-3. Open **2-Status.desktop**. Check for `1.1.0-fremont` and a bound CEC device. Test volume tap, hold and release, input switching, audio and resume.
-4. **Reboot without confirming to return to the stock driver.** Only choose **3-Confirm.desktop** if the trial worked and you want to enable it on subsequent boots.
+### Option A · Desktop ZIP
 
-**4-Rollback.desktop** disables the patch and keeps the files. **5-Uninstall.desktop** removes them. Reboot after either operation. If the desktop does not offer to run the shortcuts, use the terminal option below.
+1. Download [Fremont-CEC-3.9.10-v1.2.0.zip](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/Fremont-CEC-3.9.10-v1.2.0.zip). Extract the entire archive and open `desktop/` in Dolphin. Keep the directory structure intact.
+2. Run **1-Install.desktop**. Enter your password when prompted, save your work and reboot normally.
+3. Run **2-Status.desktop**. Look for `1.1.0-fremont-pa3`, a bound CEC device and “Packaged cecd running”. “Next boot stock driver and cecd” is expected during the trial.
+4. Move the Steam menu with the TV remote and check that releasing the key stops movement. Adjust the sound system's volume with both the TV remote and Steam. Check sound and, if you use it, resume from sleep.
+5. **Only after a successful test**, run **3-Confirm.desktop** to keep the package. If anything fails, simply reboot again. You can also use **4-Rollback.desktop** or **5-Uninstall.desktop** and reboot.
 
-### Option B · Single offline script
+If your desktop blocks shortcuts, run the following commands from the verified extracted folder.
 
-Download [install.sh](https://github.com/chen-coco/fremont-cec/releases/download/v1.1.0/install.sh) into its own directory, or use the file in the extracted ZIP. Run these commands in that directory. A failed checksum or compatibility check stops the chain.
+### Option B · Single offline installer
+
+Download [install.sh](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/install.sh) and verify the checksum. Check compatibility before installation.
 
 ```bash
-echo '36e968c38f7e55307e9c7fa4de9f91f337a306848cccc1b7ea24dc40b2bc6ad8  install.sh' | sha256sum -c - &&
-sudo bash ./install.sh check &&
-sudo bash ./install.sh install
+sudo bash ./install.sh --lang en check
+sudo bash ./install.sh --lang en install
 ```
 
-The script schedules one trial. It leaves the running desktop alone and never reboots automatically. **Reboot once**, then check the actual driver and binding.
+Reboot normally. Inspect the active components and the next boot mode.
+
+```bash
+sudo bash /var/lib/fremont-cec/manage --lang en status
+```
+
+Perform the checks in step 4 above. Confirmation requires a bound driver and the packaged `cecd` process. After confirmation, the next boot should show “patch after checks”.
+
+```bash
+sudo bash /var/lib/fremont-cec/manage --lang en confirm
+```
+
+The installer follows the system locale and accepts `--lang en` or `--lang zh-CN`. Both `bash ./install.sh --help` and `bash ./install.sh licenses` work without root.
+
+| Action | Command | After reboot |
+| --- | --- | --- |
+| Roll back | `sudo bash /var/lib/fremont-cec/manage rollback` | Stock components, package files retained |
+| Uninstall | `sudo bash /var/lib/fremont-cec/manage uninstall` | Stock components, package files and service removed |
+| Retry | `sudo bash /var/lib/fremont-cec/manage trial` | One more trial if package files were retained |
+
+The ZIP also includes `sudo bash ./rollback.sh` and `sudo bash ./uninstall.sh`. These actions leave the current session running until reboot. If you can edit the kernel command line, `fremont_cec.disable=1` skips one boot without consuming the scheduled mode.
+
+### How the trial works
+
+The pre-login [boot service](installer/fremont-cec.service) calls the [manager](installer/manage.sh). It consumes the boot request before verifying and switching drivers. It skips a busy stock driver. Only after pa3 binds does the manager publish `/run/systemd/user/cecd.service.d/95-fremont-cec.conf`, selecting `/run/fremont-cec/cecd -e` for user sessions on this boot.
+
+Persistent files live under `/var/lib/fremont-cec/` and the unit and enablement link under `/etc/systemd/system/`. Rebooting discards the executable and override in `/run`. Failed module insertion, device binding or runtime profile setup triggers an attempt to restore the stock driver. Only a successful persistent deployment schedules the next one. The installer leaves `/usr`, firmware, initramfs, home directories and Steam preferences intact.
+
+<a id="results"></a>
+
+## Hardware comparison and limits
+
+The same Fremont, minimal `cecd`, Hisense TV on HDMI 1 and Xiaomi Sound 2 Max wireless connector on ARC were used throughout. Each row describes the observation window of one boot.
+
+| Combination | Observation |
+| --- | --- |
+| pa3 + minimal cecd | Rebooted with cables untouched. Physical address `1.0.0.0`, playback address 4, audio address 5, zero kernel transmit timeouts. The TV remote moved the Steam menu and controlled volume. Steam changed and restored the reported volume, `29 → 25 → 29`. |
+| Stock driver + same cecd | Correct physical address, then lost logical address. One TV poll and 14 address self-polls timed out. Five EC busy errors. Audio system undiscovered. |
+| Back to pa3 + minimal cecd | Two initial failed claims triggered early local port recovery. The Xiaomi ARC cable was reconnected during the same window as a local port release and `cecd` restart. A runtime volume binding was refreshed afterwards. Menu navigation and volume returned, including `41 → 37 → 41` from Steam. |
+
+These observations support retaining pa3 for this setup. The registration changes alone still allowed a failure. The comparison cannot separate the effects of CEC 1.4 and suppressing vendor ID broadcasts, or demonstrate that software alone recovers an already stalled bus. Other setups, long sleep, repeated TV power cycles and full power loss need more testing.
+
+The physical tests used the same binary files as this release and a per-user service override for `cecd`. The packaged installer uses a boot-scoped `/run` override. That packaging passed isolated installation, rollback and systemd checks. A separate full hardware reboot of this packaging remains unverified.
+
+<a id="diagnostics"></a>
+
+## Diagnostics
 
 ```bash
 sudo bash /var/lib/fremont-cec/manage status
-```
-
-During a trial you should see `Current driver  1.1.0-fremont`, `CEC device bound` and `Next boot  stock driver`. If CEC works, run the following command to keep it. Otherwise leave it unconfirmed and reboot.
-
-```bash
-sudo bash /var/lib/fremont-cec/manage confirm
-```
-
-The installer follows the system language. Add `--lang en` or `--lang zh-CN` to any action. Help needs no administrator privileges.
-
-```bash
-bash ./install.sh --lang zh-CN --help
-bash ./install.sh --lang en --help
-```
-
-### Roll back, uninstall or retry
-
-| Goal | Command after installation | Effect |
-| --- | --- | --- |
-| Roll back | `sudo bash /var/lib/fremont-cec/manage rollback` | Disable the service and keep files. Reboot to stock. |
-| Uninstall | `sudo bash /var/lib/fremont-cec/manage uninstall` | Remove package files and service. Reboot to stock. |
-| Try again | `sudo bash /var/lib/fremont-cec/manage trial` | Schedule another one-boot test. |
-
-The ZIP also provides `sudo bash ./rollback.sh` and `sudo bash ./uninstall.sh`. Choose one. Neither action removes a live module mid-session.
-
-The [boot service](installer/fremont-cec.service) runs before user sessions open. The [manager](installer/manage.sh) consumes the boot request **before** switching drivers. A failed compatibility check leaves the stock driver alone. A failed insertion or binding triggers an attempt to restore it immediately. Only a successful persistent boot re-arms itself. Check picture, sound and remote control behavior yourself after the service verifies loading and binding.
-
-The package stores files in `/var/lib/fremont-cec/`, a unit and its enablement link under `/etc/systemd/system/`, and a runtime lock under `/run/`. It leaves the stock module, firmware and initramfs untouched. After a system update, check status again. A changed kernel or stock driver requires fresh validation.
-
-If available, append `fremont_cec.disable=1` to the boot command line for **one boot**. This skips the service without clearing a confirmed setting. Run rollback or uninstall to keep it disabled. To inspect a failed boot, change `-b` to `-b -1` for the preceding boot, if its journal is available.
-
-```bash
+systemctl --user show cecd.service -p ActiveState -p DropInPaths -p ExecStart
+cat /sys/bus/cec/devices/cec*/../fremont_link
 sudo journalctl -b -u fremont-cec.service --no-pager
 sudo journalctl -b -k --no-pager | grep -Ei 'fremont-cec|cros.ec.cec|error writing CEC'
 ```
 
+- `fremont_link` is a read-only snapshot. The first value counts driver faults. The second records the latest observed state. `0` untested, `1` fault, `2` peer traffic heard, `3` directed TV or audio transmission acknowledged, `4` valid audio status received afterwards. A previous state can persist. Test actual keys and sound as well.
+- pa3 guards stalled address self-polls at about 520 ms. Consecutive faults increase the hold from 10 to 60 seconds. Relevant peer traffic can shorten the wait. It never invents a free-address response or replays an accepted key. Ordinary key events and long messages retain the kernel timeout budget.
+- If the daemon is staged but unverified, check `DropInPaths`, the Steam CEC setting and `journalctl --user -b -u cecd.service`. Check navigation separately even if volume works. If both TV and audio control fail, roll back and reboot before trying more transmissions. Use `-b -1` to inspect the previous boot if available.
+
 <a id="manual"></a>
 
-## Manual installation for this boot only
+## Advanced · Load only the driver for this boot
 
-For an experienced user who wants to run [kmod commands](https://man7.org/linux/man-pages/man8/insmod.8.html) directly. You need only [cros-ec-cec.ko](https://github.com/chen-coco/fremont-cec/releases/download/v1.1.0/cros-ec-cec.ko). These commands do not run an installer, create a startup service or replace any files under `/usr`. Use the managed trial above for persistent operation.
+This procedure loads the [pa3 module](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/cros-ec-cec.ko) for this boot and leaves `cecd` unchanged. Use the [managed trial](#install) for the complete CEC 1.4 package.
 
 Start on the stock driver in a maintenance session with no active CEC clients and no managed trial or persistent mode scheduled. A live switch interrupts CEC. Do not proceed if the device is busy or your kernel disallows unsigned modules. Leave [signature enforcement](https://docs.kernel.org/admin-guide/module-signing.html), lockdown and LoadPin settings intact.
 
-**1. Inspect the device and files.** Open Bash in the directory containing the module. Compare the values with the compatibility table. Both vermagic lines must match and the last line (reference count) must be `0`.
+**1. Inspect the device and files.** Open Bash in the directory containing the module. Compare the values with the compatibility and checksum tables. Both vermagic lines must match and the last line (reference count) must be `0`.
 
 ```bash
 cat /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name
@@ -129,12 +190,12 @@ test "$(cat /proc/sys/kernel/modules_disabled)" = 0 &&
 sudo test ! -e /var/lib/fremont-cec/armed &&
 test "$(modinfo -F vermagic ./cros-ec-cec.ko)" = "$(modinfo -F vermagic cros_ec_cec)" &&
 echo "025a6de2c062fd46d1901587e258454df303cc5db1e649313f4ee218dd42d024  $(modinfo -n cros_ec_cec)" | sha256sum -c - &&
-echo 'c9d69143260275dda7e27605d749844596020da20dd1dfbf6dfa98df1bc5b8af  cros-ec-cec.ko' | sha256sum -c - &&
+echo '07ba59e26b29fd42eff334ba527601b9bb282ee770dfb3d9ead35697f8d3e2b6  cros-ec-cec.ko' | sha256sum -c - &&
 sudo rmmod cros_ec_cec &&
 { sudo insmod ./cros-ec-cec.ko || sudo modprobe cros_ec_cec; }
 ```
 
-**3. Verify binding.** Insertion can succeed even if the driver does not bind. Look for `1.1.0-fremont`, a CEC device such as `/dev/cec0`, and a link to `/sys/module/cros_ec_cec`. A checksum marked OK on its own is insufficient.
+**3. Verify binding.** Insertion can succeed even if the driver does not bind. Look for `1.1.0-fremont-pa3`, a CEC device such as `/dev/cec0`, and a link to `/sys/module/cros_ec_cec`. A checksum marked OK on its own is insufficient.
 
 ```bash
 cat /sys/module/cros_ec_cec/version
@@ -206,46 +267,31 @@ The last line prints the checksum and absolute output path. For another target, 
 
 **4. Validate before deployment.** Compare the full `modinfo -F vermagic /path/to/local.ko` with `modinfo -F vermagic cros_ec_cec` on the target. Check symbol versions, dependencies and the target kernel's signature policy. Test binding, transmit recovery and restoration of the stock driver on an isolated matching kernel. Do not replace the binary inside `install.sh` or relax its checks.
 
-| Valve kernel release used for headers | Result |
+## Checksums, source and tests
+
+| File | SHA-256 |
 | --- | --- |
-| `7.2.15-valve-stable3.9-3-1-neptune-72-g113d0e79f3b2` | Built. The published binary also passed the QEMU tests. |
-| `7.3.5-valve1-1-neptune-73-gb34e3e1d99a9` | Compiled and checked release metadata only. |
-| `7.3.9-valve1-1-neptune-73-gfffd8382c37b` | Compiled and checked release metadata only. |
+| [cros-ec-cec.ko](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/cros-ec-cec.ko) | `07ba59e26b29fd42eff334ba527601b9bb282ee770dfb3d9ead35697f8d3e2b6` |
+| [cecd](userspace/cecd.xz) after decompression | `98f295ee6090a35c0d22741c2074554d8e2da07dc67cdd1d1c3b37584e7bf097` |
+| Stock `cros-ec-cec.ko.zst` | `025a6de2c062fd46d1901587e258454df303cc5db1e649313f4ee218dd42d024` |
+| Stock `/usr/bin/cecd` | `637bf27d4167c540a79fde615faa9cc837bda97fc4cb1440b74ba1e48ae6ac9d` |
+| Stock `/usr/bin/cec-audio-control` | `03cdc0c717b40c313eada7534c0657c7645038e28999f63d40edb67204a4c7e9` |
 
-The build checks used GCC 16.1.1, GNU binutils 2.46 and pahole 1.31. Both 7.3 header configurations list GCC 16.2.1 and pahole 1.32. Their builds are compile checks only. No 7.3 module is included or supported in this release. Tool versions and source paths can affect the build ID and checksum.
+The [driver](src/cros-ec-cec.c) is based on [Linux v7.2.15](https://github.com/gregkh/linux/blob/v7.2.15/drivers/media/cec/platform/cros-ec/cros-ec-cec.c) and retains [GPL-2.0-or-later](COPYING). The [offline cecd source ZIP](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/Fremont-CEC-cecd-source-v1.2.0.zip) includes Valve sources, the patch, locked dependencies, [rebuild script](userspace/rebuild.py) and [license notices](userspace/THIRD-PARTY.txt). The modification to `linux-cec` retains [LGPL-2.1-or-later](userspace/COPYING.LESSER).
 
-## What recovery does
-
-- After a transmit timeout or repeated BUSY responses, the driver can cycle the CEC port and restore its logical address before the next write. It limits how often this can happen.
-- A timed-out volume key press may already have reached the receiver. The driver avoids replaying that press and lets a separate release command through.
-- Address allocation needs an explicit NACK. A timeout alone never establishes that an address is free.
-
-In one injected failure, `40 71` timed out with TX status `A0`. The next two commands, `40 04` and `4F 82 40 00`, both returned TX status `01`. A successful transmission alone cannot establish that a TV responded or that audio resumed.
-
-| Kernel log fragment | Meaning |
-| --- | --- |
-| `recovery cause=timeout` | The previous transmit result was missing. |
-| `cause=busy` or `cause=claim` | Recovery followed repeated BUSY responses or an address self-poll problem. |
-| `off=0 on=0 restore=0` | The requested operations returned success. When `mask=0000`, there was no address to restore. Check the next real command. |
-| `restore failed` | Transmission is paused. Re-enable CEC or reboot with the stock driver. |
-
-## Scope of testing
-
-The target SteamOS kernel ran in QEMU with a simulated HDMI connection. The tests exercised both RO and RW routines from EC F01070 (F7F0108) with injected controller events. Each region ran 58 scenarios covering 255 steps. At each of the 123 transmit positions, a separate run withheld completion and verified one successful follow-up. The kernel fault-injection suite passed 86 assertions.
-
-The driver leaves EC firmware unchanged. A port cycle can discard unread messages. A sufficiently late notification may still be ambiguous. The tests do not establish real-world ARC/eARC audio stability.
-
-Separate tests used systemd and a simulated EC to exercise the trial, automatic and manual rollback, confirmation, a one-boot skip, uninstall and failed-probe recovery. The manual commands also ran in an isolated guest on the target kernel. Desktop entry tests used a mock privilege prompt without a full SteamOS desktop.
-
-## Source and checks
-
-The [driver](src/cros-ec-cec.c) is based on [Linux v7.2.15](https://github.com/gregkh/linux/blob/v7.2.15/drivers/media/cec/platform/cros-ec/cros-ec-cec.c). See [fremont.h](src/fremont.h) for recovery logic. The original author and copyright notices are preserved. Modifications are distributed under [GPL-2.0-or-later](COPYING).
-
-To recreate the offline installer from the verified binary and templates, use `python3 -B installer/build.py`. The following checks run without installing the module. The installer tests use an unprivileged account, Bash, Python 3 and kmod. Desktop checks also need PyGObject.
+The tested binary build passed 1,123 `linux-cec` tests and 89 `cecd` tests. Run the checks below as an ordinary Linux user with Bash, Python 3.13+, a C compiler, kmod, xz and PyGObject. The driver tests simulate the EC, the installer uses redirected paths and simulated kmod/systemd, and desktop tests mock the privilege prompt. Run `python3 -B installer/build.py` to rebuild the offline script.
 
 ```bash
 sha256sum -c SHA256SUMS
 python3 -B installer/build.py --check
+testdir=$(mktemp -d)
+cc -std=gnu11 -I src tests/test-guard.c -o "$testdir/test-guard" && "$testdir/test-guard"
 python3 -B tests/installer-test.py
 python3 -B tests/desktop-test.py
+```
+
+To recreate the assets, extract the dedicated source ZIP and replace `/path/to/sources` below with its `sources/` directory. Use a new output directory. The [packager](installer/package.py) verifies all inputs and checks both archives locally.
+
+```bash
+python3 -B installer/package.py /path/to/sources ./release-output
 ```

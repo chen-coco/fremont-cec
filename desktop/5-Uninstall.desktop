@@ -4,9 +4,9 @@ Version=1.0
 Name=Fremont CEC · Uninstall
 Name[zh]=Fremont CEC · 卸载
 Name[zh_CN]=Fremont CEC · 卸载
-Comment=Remove the package and restore the stock driver on reboot
-Comment[zh]=卸载本包，重启后使用官方驱动
-Comment[zh_CN]=卸载本包，重启后使用官方驱动
+Comment=Remove the package and restore the stock driver and cecd on reboot
+Comment[zh]=卸载本包，重启后使用原厂驱动和 cecd
+Comment[zh_CN]=卸载本包，重启后使用原厂驱动和 cecd
 Exec=/usr/bin/python3 -I -c "import os,sys; from pathlib import Path; k=sys.argv[1]; p=Path.from_uri(k) if k.startswith('file:') else Path(k); os.execv('/usr/bin/bash',['bash',str(p.resolve().with_name('launch.sh')),sys.argv[2]])" %k uninstall
 Icon=edit-delete
 Terminal=true

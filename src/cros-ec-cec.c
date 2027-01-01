@@ -64,6 +64,29 @@ struct cros_ec_cec {
 	struct cros_ec_cec_port *ports[EC_CEC_MAX_PORTS];
 };
 
+/* Read-only transition counter and link state for this one-port adapter.
+ * device_driver.dev_groups has the same lifetime as the bound device.
+ */
+static ssize_t fremont_link_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct cros_ec_cec *ec = dev_get_drvdata(dev);
+	struct cros_ec_cec_port *p = ec->ports[0];
+	ssize_t count;
+
+	if (!p || !p->guard.active)
+		return -ENODEV;
+	mutex_lock(&p->adap->lock);
+	count = sysfs_emit(buf, "%u %u\n", p->guard.failures, p->guard.link);
+	mutex_unlock(&p->adap->lock);
+	return count;
+}
+static DEVICE_ATTR_RO(fremont_link);
+static struct attribute *fremont_attrs[] = {
+	&dev_attr_fremont_link.attr, NULL,
+};
+ATTRIBUTE_GROUPS(fremont);
+
 static void fremont_watch(struct work_struct *work)
 {
 	struct fremont_guard *g = container_of(to_delayed_work(work),
@@ -86,6 +109,11 @@ static void cros_ec_cec_received_message(struct cros_ec_cec_port *port,
 	port->rx_msg.len = len;
 	memcpy(port->rx_msg.msg, msg, len);
 
+	if (port->guard.active) {
+		mutex_lock(&port->adap->lock);
+		fmt_observe(&port->guard, port->adap, msg, len);
+		mutex_unlock(&port->adap->lock);
+	}
 	cec_received_msg(port->adap, &port->rx_msg);
 }
 
@@ -266,6 +294,8 @@ again:
 				  sizeof(params_v1), NULL, 0);
 	}
 
+	if (!ret)
+		fmt_budget(&port->guard, adap, cec_msg);
 	fmt_after(&port->guard, adap, ret);
 	/* Only a refused self-poll can be offered again here. No normal
 	 * message is replayed, including key presses, standby and ARC.
@@ -321,8 +351,18 @@ static int cros_ec_cec_adap_enable(struct cec_adapter *adap, bool enable)
 	if (g->active)
 		fmt_cancel(g);
 	rc = cros_ec_cec_ec_enable(adap, enable);
-	if (g->active && enable && !rc)
-		g->broken = false;
+	if (g->active && !rc) {
+		if (!enable) {
+			g->disabled_at = fmt_now();
+		} else {
+			g->broken = false;
+			if (!g->disabled_at || fmt_now() >= g->disabled_at + 3000)
+				fmt_new_session(g);
+			else
+				g->quiet_until = fmt_now() + FMT_START_MS;
+			g->disabled_at = 0;
+		}
+	}
 	return rc;
 }
 
@@ -334,8 +374,9 @@ static void fremont_status(struct cec_adapter *adap, struct seq_file *file)
 	if (!g->active)
 		return;
 	fmt_status_read(g, adap);
-	seq_printf(file, "fremont-cec pending=%u retries=%u deferred=%u broken=%u\n",
-		   g->pending, g->consecutive, g->cooldown, g->broken);
+	seq_printf(file, "fremont-cec pending=%u retries=%u deferred=%u broken=%u held=%u\n",
+		   g->pending, g->consecutive, g->cooldown, g->broken,
+		   fmt_now() < g->hold_until);
 }
 
 static void fremont_canceled(struct cec_adapter *adap, const struct cec_msg *msg)
@@ -345,12 +386,25 @@ static void fremont_canceled(struct cec_adapter *adap, const struct cec_msg *msg
 	fmt_async_cancel(&port->guard, msg);
 }
 
+static void fremont_unconfigured(struct cec_adapter *adap)
+{
+	struct cros_ec_cec_port *port = adap->priv;
+
+	/* A lost physical route is different from cecd retrying the same
+	 * address. Let the next real connection try a new registration.
+	 */
+	if (port->guard.active && !port->guard.stopped &&
+	    adap->phys_addr == CEC_PHYS_ADDR_INVALID)
+		fmt_new_session(&port->guard);
+}
+
 static const struct cec_adap_ops cros_ec_cec_ops = {
 	.adap_enable = cros_ec_cec_adap_enable,
 	.adap_log_addr = cros_ec_cec_set_log_addr,
 	.adap_transmit = cros_ec_cec_transmit,
 	.adap_status = fremont_status,
 	.adap_nb_transmit_canceled = fremont_canceled,
+	.adap_unconfigured = fremont_unconfigured,
 };
 
 #ifdef CONFIG_PM_SLEEP
@@ -582,6 +636,7 @@ static int cros_ec_cec_init_port(struct device *dev,
 				 const char * const *conns)
 {
 	struct cros_ec_cec_port *port;
+	const char *port_name;
 	int ret;
 
 	port = devm_kzalloc(dev, sizeof(*port), GFP_KERNEL);
@@ -594,6 +649,8 @@ static int cros_ec_cec_init_port(struct device *dev,
 	port->guard.active = cros_ec_cec->num_ports == 1 &&
 		dmi_match(DMI_SYS_VENDOR, "Valve") &&
 		dmi_match(DMI_PRODUCT_NAME, "Fremont");
+	if (port->guard.active)
+		port->guard.event_dev = dev;
 
 	port->adap = cec_allocate_adapter(&cros_ec_cec_ops, port, DRV_NAME,
 					  CEC_CAP_DEFAULTS |
@@ -607,7 +664,14 @@ static int cros_ec_cec_init_port(struct device *dev,
 		goto out_probe_adapter;
 	}
 
-	port->notify = cec_notifier_cec_adap_register(hdmi_dev, conns[port_num],
+	/*
+	 * Fremont has a single HDMI connector. Its amdgpu driver registers
+	 * the notifier with a NULL port name. A named lookup cannot find an
+	 * existing unnamed notifier if amdgpu wins the registration race.
+	 * Preserve named lookup on all other platforms.
+	 */
+	port_name = port->guard.active ? NULL : conns[port_num];
+	port->notify = cec_notifier_cec_adap_register(hdmi_dev, port_name,
 						      port->adap);
 	if (!port->notify) {
 		ret = -ENOMEM;
@@ -737,6 +801,7 @@ static struct platform_driver cros_ec_cec_driver = {
 	.remove = cros_ec_cec_remove,
 	.driver = {
 		.name = DRV_NAME,
+		.dev_groups = fremont_groups,
 		.pm = &cros_ec_cec_pm_ops,
 	},
 	.id_table = cros_ec_cec_id,
@@ -744,7 +809,7 @@ static struct platform_driver cros_ec_cec_driver = {
 
 module_platform_driver(cros_ec_cec_driver);
 
-MODULE_VERSION("1.1.0-fremont");
+MODULE_VERSION("1.1.0-fremont-pa3");
 MODULE_DESCRIPTION("CEC driver for ChromeOS ECs");
 MODULE_AUTHOR("Neil Armstrong <narmstrong@baylibre.com>");
 MODULE_LICENSE("GPL");

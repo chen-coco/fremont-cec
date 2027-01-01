@@ -5,18 +5,29 @@
  * always comes from the EC. Never resend an accepted CEC command here.
  */
 #define FMT_INTERVAL_MS 10000
+#define FMT_BACKOFF_MS 60000
+#define FMT_START_MS 350
+#define FMT_GAP_MS 60
 #define FMT_BUSY_WINDOW_MS 5000
 #define FMT_QUIET_MS 100
-#define FMT_MAX_RESETS 3
-#define FMT_POLL_MS 1500
+#define FMT_SLOW_AFTER 2
+#define FMT_POLL_MS 520
 #define FMT_CHECK_MS 50
+
+enum fmt_link {
+	FMT_UNTESTED, FMT_FAULT, FMT_HEARD, FMT_ACK, FMT_AUDIO,
+};
 
 struct fremont_guard {
 	struct delayed_work work;
 	unsigned int ticket;
 	unsigned int timeouts;
 	unsigned int sequence;
+	struct device *event_dev;
+	unsigned int failures, core_timeout_ms;
+	enum fmt_link link;
 	u64 due, quiet_until, retry_after, busy_until, poll_due;
+	u64 hold_until, disabled_at;
 	unsigned int strikes, consecutive;
 	bool active, stopped, asleep, pending, requested, delivering, broken;
 	bool cooldown, claim_fault, timeout_fault;
@@ -33,10 +44,81 @@ static inline u64 fmt_now(void)
 	return ktime_to_ms(ktime_get());
 }
 
+/* Updates and sysfs snapshots share the adapter mutex. Only state changes
+ * wake userspace. Do not export frame contents or input events.
+ */
+static void fmt_link_change(struct fremont_guard *g, enum fmt_link state)
+{
+	if (state == FMT_FAULT)
+		g->failures++;
+	else if (g->link == state)
+		return;
+	g->link = state;
+	if (g->event_dev)
+		sysfs_notify(&g->event_dev->kobj, NULL, "fremont_link");
+}
+
+/* A peer can start talking again while cecd has no address. A real frame
+ * permits one new attempt after settling. A broadcast is not proof that
+ * the adapter is able to transmit or that the audio system is responding.
+ */
+static void fmt_observe(struct fremont_guard *g, struct cec_adapter *a,
+			const u8 *msg, unsigned int len)
+{
+	unsigned int from, to;
+	u64 until;
+
+	if (!g->active || g->stopped || g->asleep || g->broken ||
+	    !a->is_enabled || a->phys_addr == 0xffff || len < 2)
+		return;
+	from = msg[0] >> 4;
+	to = msg[0] & 15;
+	if ((from != 0 && from != 5) ||
+	    (to != 15 && !(a->log_addrs.log_addr_mask & (1U << to))))
+		return;
+	if (g->link == FMT_FAULT) {
+		until = fmt_now() + 1800;
+		if (g->hold_until > until) {
+			g->hold_until = until;
+			g->retry_after = until;
+		}
+		fmt_link_change(g, FMT_HEARD);
+	} else if (g->link == FMT_ACK && from == 5 && to != 15 &&
+		   len == 3 && msg[1] == CEC_MSG_REPORT_AUDIO_STATUS &&
+		   (msg[2] & 127) <= 100) {
+		fmt_link_change(g, FMT_AUDIO);
+	}
+}
+
+/* Keep the core's full budget for keys, power actions, long frames and
+ * other commands. Bound only polling and short discovery/status traffic.
+ * This value is read by the CEC thread after adap_transmit returns.
+ */
+static void fmt_budget(struct fremont_guard *g, struct cec_adapter *a,
+		       const struct cec_msg *m)
+{
+	unsigned int limit;
+
+	if (!g->active)
+		return;
+	if (!g->core_timeout_ms)
+		g->core_timeout_ms = a->xfer_timeout_ms;
+	limit = g->core_timeout_ms;
+	if (m->len == 1 && limit > 1150)
+		limit = 1150;
+	if (m->len == 2 && limit > 950 &&
+	    (m->msg[1] == CEC_MSG_GIVE_AUDIO_STATUS ||
+	     m->msg[1] == CEC_MSG_GIVE_SYSTEM_AUDIO_MODE_STATUS ||
+	     m->msg[1] == CEC_MSG_GIVE_DEVICE_POWER_STATUS ||
+	     m->msg[1] == CEC_MSG_REQUEST_ACTIVE_SOURCE))
+		limit = 950;
+	a->xfer_timeout_ms = limit;
+}
+
 static void fmt_schedule(struct fremont_guard *g, unsigned int ms)
 {
 	if (!g->stopped && !g->asleep)
-		mod_delayed_work(system_wq, &g->work, msecs_to_jiffies(ms));
+		mod_delayed_work(system_percpu_wq, &g->work, msecs_to_jiffies(ms));
 }
 
 static void fmt_cancel(struct fremont_guard *g)
@@ -114,13 +196,24 @@ static int fmt_before(struct fremont_guard *g, struct cec_adapter *a)
 		fmt_recover(g, a, true);
 	if (g->broken || a->devnode.unregistered)
 		return -EIO;
+
+	/* Disabling and enabling the adapter is part of normal userspace
+	 * address retry. Keep this limit across those rapid toggles. Once
+	 * the EC has been released, do not feed it the next stuck frame.
+	 * Never queue a key for later or infer the result of a poll.
+	 */
+	if (fmt_now() < g->hold_until) {
+		if (a->is_configuring && !a->is_configured)
+			msleep(65);
+		return -EAGAIN;
+	}
 	/* The core serializes calls to adap_transmit. A prior cancelled
 	 * transfer can still have an event in the notification chain. */
 	if (g->pending) {
 		fmt_cancel(g);
 		g->quiet_until = fmt_now() + FMT_QUIET_MS;
 	}
-	/* Sleep only after a reset or cancellation. The CEC core starts its
+	/* Let the port settle before the next write. The CEC core starts its
 	 * transfer timeout after this callback. A notifier arriving meanwhile
 	 * snapshots the old ticket and cannot complete this new message.
 	 */
@@ -174,7 +267,7 @@ static bool fmt_claiming(struct cec_adapter *a, const struct cec_msg *m)
 static void fmt_arm_claim(struct fremont_guard *g, struct cec_adapter *a)
 {
 	if (!g->active || !g->pending || a->xfer_timeout_ms < FMT_POLL_MS + 500 ||
-	    fmt_now() < g->retry_after || g->consecutive >= FMT_MAX_RESETS)
+	    fmt_now() < g->retry_after)
 		return;
 	g->poll_due = fmt_now() + FMT_POLL_MS;
 	fmt_schedule(g, FMT_POLL_MS);
@@ -235,6 +328,13 @@ static void fmt_notify(struct fremont_guard *g, struct cec_adapter *a,
 	g->stats_cleared = false;
 	WRITE_ONCE(g->delivering, true);
 	g->consecutive = 0;
+	g->retry_after = 0;
+	g->hold_until = 0;
+	if (status == CEC_TX_STATUS_OK && a->transmitting->msg.len > 1 &&
+	    ((a->transmitting->msg.msg[0] & 15) == 0 ||
+	     (a->transmitting->msg.msg[0] & 15) == 5) && g->link != FMT_AUDIO)
+		fmt_link_change(g, FMT_ACK);
+	g->quiet_until = fmt_now() + FMT_GAP_MS;
 	cancel_delayed_work(&g->work);
 	mutex_unlock(&a->lock);
 	cec_transmit_attempt_done(a, status);
@@ -275,8 +375,6 @@ static void fmt_recover(struct fremont_guard *g, struct cec_adapter *a,
 
 	/* Never reset in a loop, even if every client keeps retrying. */
 	fmt_cancel(g);
-	if (g->consecutive >= FMT_MAX_RESETS)
-		return;
 	if (now < g->retry_after) {
 		/* Don't forget a second fault merely because the reset rate
 		 * limiter is still active. An accepted write supersedes this.
@@ -290,8 +388,14 @@ static void fmt_recover(struct fremont_guard *g, struct cec_adapter *a,
 	mask = a->log_addrs.log_addr_mask & 0x7fff;
 	if (mask && (mask & (mask - 1)))
 		return;
-	g->consecutive++;
-	g->retry_after = now + FMT_INTERVAL_MS;
+	if (g->consecutive < FMT_SLOW_AFTER)
+		g->consecutive++;
+	/* One wedged frame is enough. Don't pass the next queued startup
+	 * message to an EC that just entered its error/retry loop.
+	 */
+	g->hold_until = now + (g->consecutive < FMT_SLOW_AFTER ?
+				FMT_INTERVAL_MS : FMT_BACKOFF_MS);
+	g->retry_after = g->hold_until;
 	/* Serialize like cec_adap_enable(). Only this port is cycled.
 	 * Do not re-enter the CEC core or change PA / wake configuration. */
 	mutex_lock(&a->devnode.lock);
@@ -302,6 +406,8 @@ static void fmt_recover(struct fremont_guard *g, struct cec_adapter *a,
 	off = cros_ec_cec_ec_enable(a, false);
 	if (off)
 		off = cros_ec_cec_ec_enable(a, false);
+	if (!off)
+		usleep_range(18000, 22000);
 	/* Even a failed command can have reached the EC. Restore desired state. */
 	on = cros_ec_cec_ec_enable(a, true);
 	if (on)
@@ -313,10 +419,11 @@ static void fmt_recover(struct fremont_guard *g, struct cec_adapter *a,
 	}
 	mutex_unlock(&a->devnode.lock);
 	g->broken = on || la;
+	fmt_link_change(g, FMT_FAULT);
 	g->quiet_until = fmt_now() + FMT_QUIET_MS;
 	pr_warn("fremont-cec: recovery cause=%s off=%d on=%d restore=%d mask=%04x\n",
 		timeout ? "timeout" : (claim ? "claim" : "busy"), off, on, la, mask);
-	if (off && !g->broken && g->consecutive < FMT_MAX_RESETS) {
+	if (off && !g->broken && g->consecutive < FMT_SLOW_AFTER) {
 		g->cooldown = true;
 		fmt_schedule(g, FMT_INTERVAL_MS);
 	}
@@ -352,12 +459,26 @@ static void fmt_pause(struct fremont_guard *g, struct cec_adapter *a, bool stop)
 	cancel_delayed_work_sync(&g->work);
 }
 
+/* A fresh session can try immediately. Preserve the cooldown across
+ * cecd's rapid disable/enable cycles, which take about 2 ms here. */
+static void fmt_new_session(struct fremont_guard *g)
+{
+	if (g->link == FMT_ACK || g->link == FMT_AUDIO)
+		fmt_link_change(g, FMT_UNTESTED);
+	g->hold_until = 0;
+	g->retry_after = 0;
+	g->consecutive = 0;
+	g->quiet_until = fmt_now() + FMT_START_MS;
+}
+
 static void fmt_resume(struct fremont_guard *g, struct cec_adapter *a)
 {
 	if (!g->active)
 		return;
 	mutex_lock(&a->lock);
 	g->asleep = false;
+	if (!g->pending && !g->requested && !g->cooldown)
+		fmt_new_session(g);
 	if (g->pending || g->requested || g->cooldown)
 		fmt_schedule(g, 150);
 	mutex_unlock(&a->lock);

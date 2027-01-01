@@ -1,2 +1,6 @@
 * text=auto eol=lf
 *.ko binary
+*.xz binary
+*.patch whitespace=-blank-at-eol
+install.sh linguist-generated=true
+userspace/THIRD-PARTY.txt linguist-generated=true
