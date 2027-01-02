@@ -1,38 +1,42 @@
-# CEC 1.4 playback profile · 精简版播放设备配置
+# Fremont CEC v1.3.0 · User-space source / 用户态源码
 
-[Offline source ZIP / 离线源码包](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/Fremont-CEC-cecd-source-v1.2.0.zip) · [Valve linux-cec](https://gitlab.steamos.cloud/holo/linux-cec) · [Four-line patch / 四行改动](cec14-no-vendor.patch) · [License / 许可证](COPYING.LESSER) · [Dependency notices / 依赖声明](THIRD-PARTY.txt)
+[Offline source ZIP / 离线源码包](https://github.com/chen-coco/fremont-cec/releases/download/v1.3.0/Fremont-CEC-userspace-source-v1.3.0.zip) · [Dependency notices / 依赖声明](THIRD-PARTY.txt)
 
-## English
+| Component / 组件 | Changes / 改动 |
+| --- | --- |
+| [Valve cecd 0.3.0-2](https://gitlab.steamos.cloud/holo/linux-cec) | [Registration](device.patch), [CEC 1.4 and menu handling](compat.patch), [routing](routing.patch), [timers and tests](fremont.rs) · 地址申请、CEC 1.4、菜单与信号源回复 |
+| [Valve cec-audio-control 0.1.0-7](https://gitlab.steamos.cloud/holo/cec-audio-control) | [Audio route and response checks](audio.rs) · 音量通路与应答校验 |
+| [Session helper](session.py) | [Bounded recovery and HDMI volume tests](test_session.py) · 有限重试、临时本机音量与恢复测试 |
 
-Fremont CEC v1.2.0 uses the source for Valve's `cecd 0.3.0-2`, upstream revision `361be30d300c23d79cf0a74f3f02a6d94a2e6946`. When registering a single playback device, the patch sets CEC 1.4 and `CEC_VENDOR_ID_NONE` in `linux-cec/src/device.rs`. It leaves the device name, logical address selection, discovery, key handling and command line intact. `cecd --version` still reports `0.3.0`. The release ELF has SHA-256 `98f295ee6090a35c0d22741c2074554d8e2da07dc67cdd1d1c3b37584e7bf097`.
+The Git repository includes both unmodified upstream source trees in `sources/*.tar`. The **offline source ZIP** also contains the two SteamOS source packages with 154 and 145 locked crates. Extract that ZIP and run the commands below from the directory containing [rebuild.py](rebuild.py). It checks all four archives and each crate, applies the three patches in order, installs the two Rust source files into the build tree and removes the old periodic audio poll. No service is started or installed.
 
-Extract the **offline source ZIP** and run the commands below next to `rebuild.py`. GitHub's automatic source archives contain the patch and build script. Only the dedicated ZIP includes the upstream tar and the 154 locked crate archives. Build as a regular x86-64 Linux user with Python 3.12+, Git, Rust, Cargo, a C linker and standard development headers. The release build used Rust 1.97.1 and GCC 16.1.1. Toolchains are separate. Each command needs a fresh output path.
+仓库中 `sources/*.tar` 是两份未修改的上游源码。**离线源码包**还包含两个 SteamOS 源码归档，分别带有 154 和 145 个锁定版本的依赖包。解压后，在 [rebuild.py](rebuild.py) 所在目录执行下方命令。脚本校验四个归档及各个依赖包，依次应用三份补丁，将两个 Rust 文件放入构建目录并移除原定时音量查询。构建过程不会安装或启动服务。
 
-## 简体中文
+## Build and test / 构建与测试
 
-本版基于 Valve `cecd 0.3.0-2`。仅在注册单一播放设备时，将 `linux-cec/src/device.rs` 中的协议版本设为 CEC 1.4，厂商 ID 设为 `CEC_VENDOR_ID_NONE`。设备名、地址选择、设备发现、按键处理和启动参数保持原有逻辑。`cecd --version` 仍显示 `0.3.0`，请用上方 SHA-256 识别发布的程序。
+Use a regular x86-64 Linux account with Python 3.12+, Git, Rust, Cargo, rustfmt, GCC, GNU binutils, pkg-config and the development headers for libudev. The build used Rust 1.97.1, GCC 16.1.1 and the BFD linker. Toolchain differences can change the binary hashes. Use a new output directory on each run.
 
-请下载并解压上方**离线源码包**，在 `rebuild.py` 所在目录执行。GitHub 自动生成的源码归档含补丁和脚本，完整上游源码及 154 个依赖包在专用 ZIP 中。使用普通用户和 x86-64 Linux，准备 Python 3.12 以上版本、Git、Rust、Cargo、C 链接器及系统开发头文件。发布时使用 Rust 1.97.1 和 GCC 16.1.1，工具链需另备。每次执行都要用新的输出目录。
-
-## Build · 构建
+请使用 x86-64 Linux 普通用户，准备 Python 3.12 以上版本、Git、Rust、Cargo、rustfmt、GCC、GNU binutils、pkg-config 和 libudev 开发头文件。发布时使用 Rust 1.97.1、GCC 16.1.1 和 BFD 链接器。工具链不同可能影响二进制校验值。每次执行请使用新的输出目录。
 
 ```bash
 sha256sum -c SHA256SUMS
-python3 -B rebuild.py --prepare-only ./verified
-python3 -B rebuild.py ./build
-sha256sum ./build/target/release/cecd
+python3 -I -B test_session.py
+tools=$(mktemp -d)
+printf '%s\n' '#!/bin/bash' 'exec gcc "$@" -fuse-ld=bfd' > "$tools/x86_64-linux-gnu-gcc"
+chmod 755 "$tools/x86_64-linux-gnu-gcc"
+PATH="$tools:$PATH" python3 -I -B rebuild.py ./build
+sha256sum ./build/target/release/cecd ./build/target/release/cec-audio-control
 ```
 
-`--prepare-only` verifies both source archives and every packaged crate against `Cargo.lock`, then verifies that only the expected Rust file changed. The full build runs both test suites offline. It never starts a system service or installs a binary. Custom builds can differ from the released bytes.
+To inspect the patched sources without compiling, run `python3 -I -B rebuild.py --prepare-only ./verified`. The two trees are in `verified/src` and `verified/audio`.
 
-`--prepare-only` 核验两个归档及 `Cargo.lock` 中的依赖，应用补丁后检查改动范围。完整构建还会离线运行两组测试，不会启动服务或安装程序。自行编译的文件哈希可能随工具链而变化。
+只想查看合并补丁后的源码，可执行 `python3 -I -B rebuild.py --prepare-only ./verified`，两份源码位于 `verified/src` 和 `verified/audio`。
 
-| Input / 输入 | SHA-256 |
+| Output / 输出 | SHA-256 |
 | --- | --- |
-| `sources/cecd-src.tar` | `196b20a55dbcd3361ed67f92130058bd7a48d98e7a3dd3a50379e706f7e1e6ad` |
-| `sources/cecd-0.3.0-2.src.tar.gz` | `17cbf7826e1596a5b68f7b6112cd08325455c91f5c81cea67d7c139f9f09d00f` |
-| `cec14-no-vendor.patch` | `9e134c0addcbab7d867d469c20cd84b7a5ac20bf1ddf0e8cca6adc66776154dd` |
+| `cecd` | `a32125514f3ca664f67456f91c1b7847d31ae7519ea2fe87646e8469fa6f104d` |
+| `cec-audio-control` | `ecb0bfcb1c898bbdc6034e40e04c5eea85088df9d6e02e156e26a953c755cb7f` |
 
-The change to Valve's library retains LGPL-2.1-or-later. Original notices and dependency licenses are included in the sources. The build helper is GPL-2.0-or-later.
+CEC changes retain [LGPL-2.1-or-later](COPYING.LESSER), audio changes retain [MIT](COPYING.MIT) and the session and build scripts use GPL-2.0-or-later. The release archive includes the corresponding license texts.
 
-对 Valve 库的改动沿用 LGPL-2.1-or-later。源码包保留上游声明及依赖许可证。构建脚本使用 GPL-2.0-or-later。
+CEC 修改沿用 [LGPL-2.1-or-later](COPYING.LESSER)，音量程序修改沿用 [MIT](COPYING.MIT)，会话及构建脚本使用 GPL-2.0-or-later。离线源码包包含相应许可证文本。

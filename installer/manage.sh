@@ -1,8 +1,8 @@
 #!/usr/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Fremont HDMI-CEC 1.2.0. Never writes /usr, firmware or initramfs.
-# Corresponding sources and notices are in the matching v1.2.0 release.
-# https://github.com/chen-coco/fremont-cec/releases/tag/v1.2.0
+# Fremont HDMI-CEC 1.3.0. Never writes /usr, firmware or initramfs.
+# Corresponding sources and notices are in the matching v1.3.0 release.
+# https://github.com/chen-coco/fremont-cec/releases/tag/v1.3.0
 set -Eeuo pipefail
 export PATH=/usr/bin:/usr/sbin:/bin:/sbin
 unset CDPATH BASH_ENV ENV
@@ -14,19 +14,28 @@ ORIG=025a6de2c062fd46d1901587e258454df303cc5db1e649313f4ee218dd42d024
 ORIG_SRC=BB4E55917AAF56D16A06438
 MODHASH=__KO_HASH__
 CECDHASH=__CECD_HASH__
+AUDIOHASH=__AUDIO_HASH__
+SESSIONHASH=__SESSION_HASH__
 ORIG_CECD=637bf27d4167c540a79fde615faa9cc837bda97fc4cb1440b74ba1e48ae6ac9d
 ORIG_AUDIO=03cdc0c717b40c313eada7534c0657c7645038e28999f63d40edb67204a4c7e9
 ORIG_UNIT=02a7714501a4d6ae43e9c5e398168c8cffe80b8a9366d7ce52450808c779fa4d
+ORIG_AUDIO_UNIT=b2656fa5ae82b553d45dc1a1fda8542102f1782610baa03638d4bab01a61bc2a
+ORIG_SOCKET=81df0cd3b337693355af922058e31b8fb463f8f0cd78ffb84d82ad4c08daa219
+ORIG_MANAGER_UNIT=50d1efc0950f853dafe4f8a7402eb6b99e840b875da4ea238bd5e999fe2047a8
 D=/var/lib/fremont-cec
 R=/run/fremont-cec
 USER_UNITS=/run/systemd/user
 PROFILE=$USER_UNITS/cecd.service.d/95-fremont-cec.conf
+AUDIO_PROFILE=$USER_UNITS/cec-audio-control.service.d/95-fremont-cec.conf
+MANAGER_PROFILE=$USER_UNITS/steamos-manager.service.d/95-fremont-cec.conf
+SESSION_UNIT=$USER_UNITS/fremont-cec-session.service
+PROFILES=("$SESSION_UNIT" "$MANAGER_PROFILE" "$AUDIO_PROFILE" "$PROFILE")
 UNIT=fremont-cec.service
 U=/etc/systemd/system/$UNIT
 LINK=/etc/systemd/system/multi-user.target.wants/$UNIT
 M=/sys/module/cros_ec_cec
 MOD=cros_ec_cec
-TAG=fremont-cec-v1.2
+TAG=fremont-cec-v1.3
 ui=en
 select_language() {
     local loc=${LC_ALL:-${LC_MESSAGES:-${LANGUAGE:-${LANG:-C}}}}
@@ -37,8 +46,8 @@ say() {
 }
 die() { say "Stopped. $1" "停止：$2" >&2; exit 1; }
 usage() {
-    say "Fremont HDMI-CEC 1.2.0 | SteamOS 3.9.10 | unsigned pa3 module + CEC 1.4" \
-        "Fremont HDMI-CEC 1.2.0 | SteamOS 3.9.10 | 未签名 pa3 模块 + CEC 1.4"
+    say "Fremont HDMI-CEC 1.3.0 | SteamOS 3.9.10 | unsigned pa3 module + CEC 1.4" \
+        "Fremont HDMI-CEC 1.3.0 | SteamOS 3.9.10 | 未签名 pa3 模块 + CEC 1.4"
     say "Usage  sudo bash $0 [--lang en|zh-CN] [action]" \
         "用法  sudo bash $0 [--lang en|zh-CN] [操作]"
     say "check      Verify hardware, kernel and stock components" "check      检查机型、内核、官方驱动和 CEC 程序"
@@ -61,12 +70,14 @@ owned() {
 mine() { [[ $(readval "$M/version") == "$VER" && $(readval "$M/srcversion") == "$SRC" ]]; }
 original() { [[ $(readval "$M/srcversion") == "$ORIG_SRC" ]] && ! mine; }
 bound() {
-    local node
-    for node in /sys/bus/cec/devices/cec[0-9]*; do
-        [[ -e $node && -c /dev/${node##*/} ]] || continue
-        [[ $(readlink -f "$node/../driver/module" 2>/dev/null) == "$M" ]] && return 0
-    done
-    return 1
+    local node=/sys/bus/cec/devices/cec0
+    [[ -e $node && -c /dev/cec0 && $(readlink -f "$node/../driver/module" 2>/dev/null) == "$M" ]]
+}
+link_snapshot() {
+    local value
+    value=$(readval /sys/bus/cec/devices/cec0/../fremont_link) || return 1
+    [[ $value =~ ^[0-9]+[[:space:]][0-4]$ ]] || return 1
+    printf '%s\n' "$value"
 }
 ready() {
     local i
@@ -84,7 +95,10 @@ check_host() {
     [[ $(readval /sys/class/dmi/id/sys_vendor) == Valve &&
        $(readval /sys/class/dmi/id/product_name) == Fremont ]] || die "This driver requires Valve Fremont." "仅匹配 Valve Fremont。"
     [[ -d /run/systemd/system ]] || die "SteamOS must be running systemd." "需要由 systemd 启动的 SteamOS。"
-    for cap in modinfo modprobe insmod rmmod sha256sum base64 xz flock sync systemctl mktemp install stat readlink grep pgrep; do
+    for f in /sys/bus/cec/devices/cec[0-9]*; do
+        [[ ! -e $f || ${f##*/} == cec0 ]] || die "Only a single CEC adapter is supported." "仅支持单个 CEC 适配器。"
+    done
+    for cap in modinfo modprobe insmod rmmod sha256sum base64 xz flock sync systemctl mktemp install stat readlink grep pgrep python3 fuser cec-ctl wpctl pw-dump busctl varlinkctl journalctl; do
         command -v "$cap" >/dev/null || die "Missing tool $cap." "缺少 $cap"
     done
     [[ $(readval /proc/sys/kernel/modules_disabled) == 0 ]] || die "The kernel has disabled module loading." "内核禁止加载模块。"
@@ -101,7 +115,10 @@ check_host() {
     [[ "$f" -ef "/usr/lib/modules/$K/kernel/drivers/media/cec/platform/cros-ec/cros-ec-cec.ko.zst" ]] ||
         die "Unexpected stock module location or another replacement is installed." "原驱动路径异常或已有其他替代驱动。"
     checkhash "$f" "$ORIG" || die "Stock driver checksum differs from the target SteamOS 3.9.10 package." "原驱动文件与 3.9.10 稳定包不符。"
-    checkhash /usr/bin/cecd "$ORIG_CECD" &&
+    checkhash /usr/lib/systemd/user/cec-audio-control.service "$ORIG_AUDIO_UNIT" &&
+        checkhash /usr/lib/systemd/user/cec-audio-control.socket "$ORIG_SOCKET" &&
+        checkhash /usr/lib/systemd/user/steamos-manager.service "$ORIG_MANAGER_UNIT" &&
+        checkhash /usr/bin/cecd "$ORIG_CECD" &&
         checkhash /usr/bin/cec-audio-control "$ORIG_AUDIO" &&
         checkhash /usr/lib/systemd/user/cecd.service "$ORIG_UNIT" ||
         die "Stock CEC programs or user unit differ from the tested build." "原厂 CEC 程序或用户服务与测试版本不符。"
@@ -110,47 +127,107 @@ check_host() {
 check_payload() {
     local ko=$1/cros-ec-cec.ko
     checkhash "$ko" "$MODHASH" || die "Patch module checksum mismatch." "补丁模块校验不通过。"
-    checkhash "$1/cecd" "$CECDHASH" || die "CEC 1.4 daemon checksum mismatch." "精简版 cecd 校验不通过。"
+    checkhash "$1/cecd" "$CECDHASH" || die "CEC 1.4 daemon checksum mismatch." "cecd 校验不通过。"
+    checkhash "$1/cec-audio-control" "$AUDIOHASH" || die "Audio service checksum mismatch." "音量服务校验不通过。"
+    checkhash "$1/session.py" "$SESSIONHASH" || die "Recovery helper checksum mismatch." "恢复脚本校验不通过。"
     [[ $(modinfo -F name "$ko") == "$MOD" &&
        $(modinfo -F version "$ko") == "$VER" &&
        $(modinfo -F srcversion "$ko") == "$SRC" &&
        $(modinfo -F vermagic "$ko") == "$(modinfo -F vermagic "$MOD")" ]] ||
         die "Module name, version, srcversion or vermagic mismatch." "模块名称、版本、srcversion 或 vermagic 不符。"
 }
-# Install only in /run after the module binds, before the user manager starts.
-# A normal reboot discards both files even if the boot service is skipped.
+# Userspace components are published together in /run, before login.
+# No files in a Steam user's home or in /usr are modified.
 profile_text() {
-    printf '%s\n' '[Service]' 'ExecStart=' "ExecStart=$R/cecd -e"
+    case $1 in
+        "$PROFILE")
+            printf '%s\n' '[Unit]' 'Wants=fremont-cec-session.service' \
+                '[Service]' 'ExecStart=' "ExecStart=$R/cecd -e"
+            cat <<'STOP'
+ExecStopPost=-/usr/bin/bash -c 'if test "$$SERVICE_RESULT" = success && grep -qx "1[.]1[.]0-fremont-pa3" /sys/module/cros_ec_cec/version && grep -qx 0 /sys/module/cros_ec_cec/refcnt && test -w /dev/cec0 && ! /usr/bin/fuser -s /dev/cec0; then /usr/bin/cec-ctl -d /dev/cec0 -s --clear; fi'
+STOP
+            ;;
+        "$AUDIO_PROFILE")
+            printf '%s\n' '[Unit]' 'After=cecd.service' '[Service]' 'ExecStart=' \
+                "ExecStart=$R/cec-audio-control -d \"\""
+            ;;
+        "$MANAGER_PROFILE") printf '%s\n' '[Unit]' 'After=cecd.service';;
+        "$SESSION_UNIT")
+            cat <<UNITFILE
+[Unit]
+Description=Fremont CEC recovery and HDMI volume fallback
+After=cecd.service
+PartOf=cecd.service
+ConditionPathExistsGlob=/sys/bus/platform/drivers/cros-ec-cec/cros-ec-cec.*/fremont_link
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I -B $R/session.py
+NoNewPrivileges=yes
+TimeoutStopSec=4s
+UMask=0077
+UNITFILE
+            ;;
+        *) return 1;;
+    esac
 }
 check_profile_paths() {
-    local dir f
+    local dir f name
     for dir in /etc/systemd/user /etc/xdg/systemd/user "$USER_UNITS" /usr/lib/systemd/user; do
-        for f in "$dir/cecd.service" "$dir"/cecd.service.d/*.conf; do
-            [[ $f != /usr/lib/systemd/user/cecd.service && $f != "$PROFILE" ]] || continue
-            [[ ! -e $f && ! -L $f ]] ||
-                die "Another cecd override exists at $f." "检测到其他 cecd 配置 $f。"
+        for name in cecd.service cec-audio-control.service cec-audio-control.socket steamos-manager.service fremont-cec-session.service; do
+            for f in "$dir/$name" "$dir/$name.d"/*.conf; do
+                if [[ $dir == /usr/lib/systemd/user && $name != fremont-cec-session.service && $f == "$dir/$name" ]]; then
+                    continue
+                fi
+                case "$f" in
+                    "$PROFILE"|"$MANAGER_PROFILE"|"$AUDIO_PROFILE"|"$SESSION_UNIT")
+                        # A previously staged profile is legitimate only for this boot.
+                        if owned && [[ ! -L $f && -f $f && $(readval "$f") == "$(profile_text "$f")" ]]; then
+                            continue
+                        fi;;
+                esac
+                [[ ! -e $f && ! -L $f ]] ||
+                    die "Another CEC or manager override exists at $f." "检测到其他 CEC 或管理器配置 $f。"
+            done
         done
     done
 }
 prepare_runtime() {
-    local dir
-    [[ ! -e $PROFILE && ! -L $PROFILE ]] || die "Runtime profile already exists." "本次启动已有同名运行时配置。"
-    for dir in "$USER_UNITS" "$USER_UNITS/cecd.service.d"; do
-        if [[ ! -e $dir ]]; then mkdir -m 0755 -- "$dir"; fi
+    local dir file idx
+    for dir in "$USER_UNITS" "$USER_UNITS"/{cecd,cec-audio-control,steamos-manager}.service.d; do
+        if [[ ! -e $dir && ! -L $dir ]]; then mkdir -m 0755 -- "$dir"; fi
         [[ -d $dir && ! -L $dir && $(stat -c '%u:%a' "$dir") == 0:755 ]] ||
             die "Unexpected runtime unit directory $dir." "运行时服务目录权限异常 $dir。"
     done
     mkdir -m 0755 -- "$R"
     runtime_created=1
-    install -m 0755 "$D/cecd" "$R/cecd"
-    [[ -x $R/cecd ]] && checkhash "$R/cecd" "$CECDHASH" ||
-        die "Cannot run the verified daemon from /run." "无法从 /run 运行已校验的 cecd。"
-    profile_text > "$R/override.conf"
-    chmod 0644 "$R/override.conf"
+    for file in cecd cec-audio-control; do
+        install -m 0755 "$D/$file" "$R/$file"
+        [[ -x $R/$file ]] || die "Cannot execute $R/$file." "无法执行 $R/$file。"
+    done
+    install -m 0644 "$D/session.py" "$R/session.py"
+    for idx in "${!PROFILES[@]}"; do
+        file=${PROFILES[idx]}
+        [[ ! -e $file && ! -L $file ]] || die "Runtime file exists at $file." "运行时文件已存在 $file。"
+        profile_text "$file" > "$R/override.$idx"
+        chmod 0644 "$R/override.$idx"
+    done
+}
+publish_profiles() {
+    local idx
+    for idx in "${!PROFILES[@]}"; do
+        ln -T "$R/override.$idx" "${PROFILES[idx]}"
+        profile_created=$((idx + 1))
+    done
 }
 profile_ok() {
-    [[ -x $R/cecd && -f $PROFILE && $(readval "$PROFILE") == "$(profile_text)" ]] &&
-        checkhash "$R/cecd" "$CECDHASH"
+    local f
+    [[ -x $R/cecd && -x $R/cec-audio-control && -r $R/session.py ]] &&
+        checkhash "$R/cecd" "$CECDHASH" && checkhash "$R/cec-audio-control" "$AUDIOHASH" &&
+        checkhash "$R/session.py" "$SESSIONHASH" || return 1
+    for f in "${PROFILES[@]}"; do
+        [[ -f $f && ! -L $f && $(readval "$f") == "$(profile_text "$f")" ]] || return 1
+    done
 }
 daemon_running() {
     local pid found=0
@@ -158,7 +235,19 @@ daemon_running() {
         [[ /proc/$pid/exe -ef "$R/cecd" ]] || return 1
         found=1
     done < <(pgrep -x cecd)
-    ((found))
+    ((found)) || return 1
+    # The helper is an isolated interpreter, not an executable named session.py.
+    found=0
+    while read -r pid; do
+        [[ /proc/$pid/exe -ef /usr/bin/python3 ]] || return 1
+        found=1
+    done < <(pgrep -fx "/usr/bin/python3 -I -B $R/session[.]py")
+    ((found)) || return 1
+    # Socket activation may leave the provider idle. Never accept a running stock provider.
+    while read -r pid; do
+        [[ /proc/$pid/exe -ef "$R/cec-audio-control" ]] || return 1
+    done < <(pgrep -f '^/[^ ]*/cec-audio-control( |$)')
+    return 0
 }
 managed_unit() {
     [[ ! -L $U && -f $U ]] && grep -qxF "# $TAG" "$U"
@@ -188,9 +277,12 @@ on_exit() {
     local rc=$?
     trap - EXIT INT TERM HUP
     set +e
-    if ((profile_created)); then rm -f -- "$PROFILE"; fi
+    local idx
+    for ((idx=0; idx<profile_created; ++idx)); do
+        if [[ ${PROFILES[idx]} -ef $R/override.$idx ]]; then rm -f -- "${PROFILES[idx]}"; fi
+    done
     if ((runtime_created)); then
-        rm -f -- "$R/cecd" "$R/override.conf"
+        rm -f -- "$R/cecd" "$R/cec-audio-control" "$R/session.py" "$R"/override.{0..3}
         rmdir -- "$R" 2>/dev/null
     fi
     if ((restore)); then
@@ -204,7 +296,7 @@ on_exit() {
         fi
     fi
     if [[ -n $stage ]]; then
-        rm -f -- "$stage"/{owner,manage,cros-ec-cec.ko,cecd,service}
+        rm -f -- "$stage"/{owner,manage,cros-ec-cec.ko,cecd,cec-audio-control,session.py,service}
         rmdir -- "$stage" 2>/dev/null
     fi
     if ((newdir)); then
@@ -214,7 +306,7 @@ on_exit() {
             rm -f -- "$U"
             systemctl daemon-reload
         fi
-        rm -f -- "$D"/{owner,manage,cros-ec-cec.ko,cecd,service}
+        rm -f -- "$D"/{owner,manage,cros-ec-cec.ko,cecd,cec-audio-control,session.py,service}
         rmdir -- "$D" 2>/dev/null
     fi
     exit "$rc"
@@ -242,7 +334,8 @@ install_pack() {
         die "Another Fremont CEC version is installed. Use its original uninstaller, reboot to stock and retry. Rollback alone retains the files." "检测到其他版本的 Fremont CEC。请用原版本的卸载方式移除，重启恢复原厂后再安装。仅回滚会保留文件。"
     fi
     if owned; then
-        checkhash "$D/cros-ec-cec.ko" "$MODHASH" && checkhash "$D/cecd" "$CECDHASH" ||
+        checkhash "$D/cros-ec-cec.ko" "$MODHASH" && checkhash "$D/cecd" "$CECDHASH" &&
+            checkhash "$D/cec-audio-control" "$AUDIOHASH" && checkhash "$D/session.py" "$SESSIONHASH" ||
             die "Different build or invalid files. Nothing overwritten. Use the original uninstaller, reboot to stock and retry." "已有其他版本或文件校验异常，未覆盖。升级前先用原安装包卸载，重启恢复原厂后再安装。"
         [[ ! -e $D/armed ]] || die "A trial is already scheduled or persistent mode is enabled. Use status to inspect it." "已安排试用或已启用。可用 status 查看。"
         trial
@@ -258,7 +351,7 @@ install_pack() {
     unpack_payload "$stage"
     check_payload "$stage"
     chmod 700 "$stage/manage"
-    chmod 600 "$stage/cros-ec-cec.ko" "$stage/cecd"
+    chmod 600 "$stage/cros-ec-cec.ko" "$stage/cecd" "$stage/cec-audio-control" "$stage/session.py"
     mv -T "$stage" "$D"
     stage=
     newdir=1
@@ -291,19 +384,19 @@ boot() {
     rmmod "$MOD" || die "Stock driver busy. No forced unload attempted." "原驱动正被使用，未强制卸载。"
     insmod "$D/cros-ec-cec.ko" || die "Failed to load the patch." "加载补丁失败。"
     ready mine || die "The patch did not bind to the CEC device." "补丁未绑定 CEC 设备。"
-    # Publish the complete drop-in without overwriting an existing file.
-    ln -T "$R/override.conf" "$PROFILE"
-    profile_created=1
-    rm -- "$R/override.conf"
-    profile_ok || die "Runtime daemon setup failed." "运行时 cecd 配置校验失败。"
+    link_snapshot >/dev/null || die "Missing pa3 link status." "无法读取 pa3 链路状态。"
+    publish_profiles
+    profile_ok || die "Runtime service setup failed." "运行时服务配置校验失败。"
     cat /proc/sys/kernel/random/boot_id > "$D/last-good"
     if [[ $mode == persistent ]]; then arm persistent; fi
     restore=0
     runtime_created=0
     profile_created=0
-    say "Fremont CEC $VER bound in $mode mode. CEC 1.4 is staged for login." "Fremont CEC $VER 已绑定，模式 $mode。登录时将启用 CEC 1.4。"
+    rm -f -- "$R"/override.{0..3} || :
+    say "Fremont CEC $VER bound in $mode mode. CEC 1.4, audio and recovery services staged for login." "Fremont CEC $VER 已绑定，模式 $mode。登录时将启用 CEC 1.4、音量及恢复服务。"
 }
 confirm() {
+    local snapshot
     check_host
     check_profile_paths
     if ! owned || ! managed_unit || ! mine || ! bound; then
@@ -315,7 +408,9 @@ confirm() {
     own_links
     check_payload "$D"
     profile_ok && daemon_running ||
-        die "The packaged cecd must be running. Check Steam CEC settings and user overrides." "未检测到本包的 cecd 正在运行。请检查 Steam 的 CEC 设置和个人服务覆盖。"
+        die "Verify cecd, recovery and HDMI volume services. Check Steam CEC settings and overrides." "未检测到本包的守护程序或恢复服务，请检查 Steam 的 CEC 设置和个人服务覆盖。"
+    snapshot=$(link_snapshot) && [[ ${snapshot##* } != 1 ]] ||
+        die "CEC link unavailable. Check menu, sound and volume before confirming." "CEC 链路异常。请先确认菜单、声音和音量都正常再保留补丁。"
     systemctl enable "$UNIT" || die "Could not enable the service." "无法启用开机服务。"
     arm persistent
     say "Confirmed. Future boots will recheck the driver and CEC software." "已确认。后续启动仍会核对驱动和 CEC 程序。"
@@ -330,7 +425,7 @@ revert() {
     rm -f -- "$D/armed" "$D/new-state" "$D/last-good"
     if [[ -L $LINK ]]; then rm -f -- "$LINK"; fi
     if [[ $1 == uninstall ]]; then
-        rm -f -- "$U" "$D/manage" "$D/service" "$D/cros-ec-cec.ko" "$D/cecd" "$D/owner" "$D/consumed"
+        rm -f -- "$U" "$D/manage" "$D/service" "$D/cros-ec-cec.ko" "$D/cecd" "$D/cec-audio-control" "$D/session.py" "$D/owner" "$D/consumed"
         rmdir -- "$D" || say "Other files in this directory were preserved." "保留目录中的非本包文件。"
         say "Package uninstalled." "已卸载本包。"
     else
@@ -340,15 +435,22 @@ revert() {
     say "Stock files are unchanged. Reboot normally to restore the stock driver and cecd." "原文件未被修改。请正常重启以恢复原厂驱动和 cecd。"
 }
 status() {
-    local running
+    local running snapshot
     running=$(uname -r)
     say "Running kernel $running" "运行内核 $running"
     if mine; then say "Current driver  $VER" "当前驱动  $VER"
     elif original; then say "Current driver  3.9.10 stock" "当前驱动  3.9.10 官方版本"
     else say "Current driver  not loaded or another version" "当前驱动  未加载或其他版本"; fi
     if bound; then say "CEC device bound" "CEC 设备已绑定"; else say "No CEC binding detected" "未检测到 CEC 绑定"; fi
+    if mine && snapshot=$(link_snapshot); then
+        say "CEC faults and last state  $snapshot" "CEC 累计故障数及最近状态  $snapshot"
+        if [[ ${snapshot##* } == 1 ]]; then
+            say "If menu and volume stay unresponsive on the tested setup, restart the TV and reconnect HDMI ARC." \
+                "若实测组合的菜单和音量持续无响应，请重启电视并重新连接 HDMI ARC。"
+        fi
+    fi
     if profile_ok && daemon_running; then
-        say "Packaged cecd running  CEC 1.4, no vendor ID" "本包 cecd 运行中  CEC 1.4，无厂商 ID"
+        say "Packaged cecd running  CEC 1.4, recovery active" "本包 cecd 运行中  CEC 1.4，恢复服务已运行"
     elif profile_ok; then
         say "CEC 1.4 staged, packaged cecd not verified running" "已配置 CEC 1.4，尚未确认本包 cecd 正在运行"
     else

@@ -25,9 +25,9 @@ trap finish EXIT
 [[ $# == 1 ]] || exit 2
 action=$1
 case "$action" in
-    install) show "Try pa3 + CEC 1.4 once. Reboot again without confirming to restore the stock driver and cecd." \
-        "试用 pa3 和 CEC 1.4 一次。试用后不确认，再重启将自动恢复原厂驱动和 cecd。";;
-    status) show "Checking driver, daemon and boot status." "检查驱动、cecd 及开机状态。";;
+    install) show "Try pa3, CEC 1.4 and audio recovery for one boot. Reboot without confirming to restore stock software." \
+        "试用一次 pa3、CEC 1.4 和音量恢复服务。试用后不确认，再重启将恢复原厂软件。";;
+    status) show "Checking driver, CEC services and boot status." "检查驱动、CEC 服务及开机状态。";;
     confirm) show "Keep the tested patch enabled after reboots." "确认保留已试用的补丁，今后开机继续启用。";;
     rollback) show "Disable the patch. Reboot afterwards. Files will be kept." "停用补丁并保留文件，完成后请重启。";;
     uninstall) show "Remove this package. Reboot afterwards." "卸载本包，完成后请重启。";;

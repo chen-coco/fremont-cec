@@ -1,0 +1,70 @@
+--- a/cecd/src/device.rs
++++ b/cecd/src/device.rs
+@@ -355,8 +355,21 @@
+     }
+ 
+     async fn handle_message(&mut self, envelope: Envelope) -> Result<()> {
++        if let Some(port) = self.fremont.as_mut() {
++            port.received(Instant::now());
++        }
+         let initiator = envelope.initiator;
+         let destination = envelope.destination;
++        if self.fremont.is_some() && !self.active && initiator == LogicalAddress::Tv {
++            // A directly addressed menu selection is enough to update local state.
++            // Never broadcast a source announcement merely because a key arrived.
++            let navigation = fremont::tv_navigation(
++                &envelope.message, destination, &self.interface.get().await.cached_log_addrs,
++            );
++            if navigation {
++                self.set_active(true).await?;
++            }
++        }
+         debug!(
+             "Got message from {initiator} ({:x}) to {destination} ({:x}): {:?}",
+             initiator as u8, destination as u8, envelope.message
+@@ -427,6 +440,9 @@
+             MessageData::Valid(Message::Standby)
+                 if self.system.lock().await.config.allow_standby =>
+             {
++                if let Some(port) = self.fremont.as_mut() {
++                    port.cancel_source();
++                }
+                 if let Err(e) = self.system.suspend().await {
+                     error!("Failed to standby: {e}");
+                     Some((
+@@ -503,6 +519,14 @@
+         };
+ 
+         if let Some((reply, address)) = reply {
++            if let (Some(port), Message::ActiveSource { address: physical }) =
++                (self.fremont.as_mut(), &reply)
++            {
++                if address == LogicalAddress::Broadcast {
++                    port.request_source((*physical).into());
++                    return Ok(());
++                }
++            }
+             for i in 0..REPLY_RETRIES {
+                 let Err(err) = self.device.lock().await.tx_message(&reply, address).await else {
+                     break;
+@@ -611,7 +635,8 @@
+                 Ok(())
+             }
+             SystemMessage::Standby { standby_tv, force } => {
+-                if self.fremont.is_some() {
++                if let Some(port) = self.fremont.as_mut() {
++                    port.cancel_source();
+                     self.with_logical_address_queue.clear();
+                 }
+                 let device = self.device.lock().await;
+@@ -689,7 +714,9 @@
+ 
+     async fn set_active(&mut self, active: bool) -> Result<()> {
+         if let Some(port) = self.fremont.as_mut() {
+-            port.source_seen();
++            if !active {
++                port.cancel_source();
++            }
+         }
+         if self.active == active {
+             return Ok(());

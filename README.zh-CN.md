@@ -1,25 +1,25 @@
-# Fremont HDMI-CEC v1.2.0
+# Fremont HDMI-CEC v1.3.0
 
 [English](README.md) · **简体中文**
 
 给 **Valve Steam Machine（Fremont）** 的 HDMI-CEC 兼容性补丁。适用于开机后电视遥控器无法操作 Steam、机器控制音响失败，或接入机器后电视与 ARC 音响的联动中断等情况。请先核对下方机型和内核。
 
-**[下载桌面安装包](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/Fremont-CEC-3.9.10-v1.2.0.zip)** · [单文件离线安装器](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/install.sh) · [附件校验值](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/SHA256SUMS.txt) · [发布说明](https://github.com/chen-coco/fremont-cec/releases/tag/v1.2.0)
+**[下载桌面安装包](https://github.com/chen-coco/fremont-cec/releases/download/v1.3.0/Fremont-CEC-3.9.10-v1.3.0.zip)** · [单文件离线安装器](https://github.com/chen-coco/fremont-cec/releases/download/v1.3.0/install.sh) · [附件校验值](https://github.com/chen-coco/fremont-cec/releases/download/v1.3.0/SHA256SUMS.txt) · [发布说明](https://github.com/chen-coco/fremont-cec/releases/tag/v1.3.0)
 
-[从旧版本升级](#upgrade) · [安装与回退](#install) · [实机对照](#results) · [诊断](#diagnostics) · [只加载驱动](#manual) · [驱动编译](#rebuild) · [cecd 源码与构建](userspace/README.md)
+[从旧版本升级](#upgrade) · [安装与回退](#install) · [实机对照](#results) · [诊断](#diagnostics) · [只加载驱动](#manual) · [驱动编译](#rebuild) · [用户态源码与构建](userspace/README.md)
 
 > [!WARNING]
-> 第三方实验版本，包含未签名的内核模块。在一套电视和音响上完成过重启与遥控实测。**已卡住的 ARC 链路仍可能需要重新连接。** 请保留系统安全设置，勿强制加载。首次安装只试用一次，试用后不确认，再重启一次恢复原厂驱动和 `cecd`。
+> 第三方实验版本，包含未签名的内核模块。请保留系统安全设置，勿强制加载。首次安装只试用一次，未确认时下次重启恢复原厂组件。**实测组合的 CEC 持续无响应时，请[重启电视并重新连接 HDMI ARC](#arc-recovery)。**
 
 ## 本版改了什么
 
 | 组件 | 改动 |
 | --- | --- |
 | [内核驱动 pa3](src/fremont.h) | 单端口 Fremont 与 AMD 显卡共用 HDMI 物理地址通知。保护申请逻辑地址时的自轮询，限制短查询的等待时间和连续故障后的发送频率。 |
-| [精简版 cecd](userspace/cec14-no-vendor.patch) | 基于 Valve `0.3.0-2`，只在注册单一播放设备时声明 **CEC 1.4**，并将厂商 ID 置为 `CEC_VENDOR_ID_NONE`，取消注册时的厂商 ID 广播。 |
-| 其他服务 | 使用原厂 `cec-audio-control` 和 SteamOS 管理器。保留原有设备名、地址选择、菜单按键和发现逻辑。没有常驻辅助程序、额外用户态重试、开机延迟脚本或音量设置写入。 |
+| [cecd](userspace/fremont.rs) | 保留 CEC 1.4，取消注册时的厂商 ID 广播。启动时等 12 秒，重新连接后等 5 秒再申请地址。延后并合并重复的信号源回复，取消启动时主动查询当前信号源的广播。 |
+| [音量控制](userspace/audio.rs)和[会话服务](userspace/session.py) | 检查音响的实际应答，限制故障重试次数。链路异常时可在 HDMI 空闲时临时改用本机音量，音响应答后按原设置接回。保留已保存的偏好和用户手动调节。 |
 
-CEC 1.4 是控制协议版本。补丁不更改 HDMI 视频模式、带宽、分辨率、刷新率或音频格式。**单独安装 `.ko` 只会得到驱动部分。** 要试用实测组合，请用桌面包或单文件安装器。
+CEC 1.4 是控制协议版本。补丁不更改 HDMI 视频模式、带宽、分辨率、刷新率或音频格式。**单独安装 `.ko` 只会得到驱动部分。** 要安装全部组件，请用桌面包或单文件安装器。
 
 ## 兼容范围
 
@@ -29,9 +29,9 @@ CEC 1.4 是控制协议版本。补丁不更改 HDMI 视频模式、带宽、分
 | SteamOS | 3.9.10，实测系统构建 `20261217.1` |
 | 完整内核 | `7.2.15-valve-stable3.9-3-1-neptune-72-g113d0e79f3b2` |
 | 驱动 | `1.1.0-fremont-pa3`，`srcversion F19BFA18AF920701380A105` |
-| 守护程序 | `cecd 0.3.0`，启动参数 `-e` |
+| 用户服务 | 基于 Valve `cecd 0.3.0-2`（参数 `-e`）及 `cec-audio-control 0.1.0-7`，另含会话辅助程序 |
 
-`v1.2.0` 是组合包版本。组件保留实测时的版本号。安装器会核对机型、内核、原厂模块、`cecd`、音量程序和用户服务的校验值。系统升级后如校验不通过，请保留新版原厂组件。
+`v1.3.0` 是组合包版本。安装器核对机型、内核、原厂驱动、CEC 程序、用户服务及音量套接字的配置文件。系统升级后如校验不通过，请保留新版原厂组件。
 
 <a id="upgrade"></a>
 
@@ -74,21 +74,21 @@ systemctl --user show cecd.service -p ExecStart -p DropInPaths
 
 - 在桌面模式操作，准备 SteamOS 账户的 `sudo` 密码。确认电视和 Steam 的 HDMI-CEC 开关已开启。安装全程可离线，无需关闭系统只读保护。
 - 已安装旧补丁的用户请先完成[旧版本清理和重启检查](#upgrade)。安装器会拒绝覆盖已有的其他版本。
-- 下载 [SHA256SUMS.txt](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/SHA256SUMS.txt) 到附件同一目录，运行 `sha256sum --ignore-missing -c SHA256SUMS.txt`。确认实际下载的文件名显示 `OK`。解压后还可在包内执行 `sha256sum -c SHA256SUMS`。哈希用于核对文件内容，发布包没有数字签名。
+- 下载 [SHA256SUMS.txt](https://github.com/chen-coco/fremont-cec/releases/download/v1.3.0/SHA256SUMS.txt) 到附件同一目录，运行 `sha256sum --ignore-missing -c SHA256SUMS.txt`。确认实际下载的文件名显示 `OK`。解压后还可在包内执行 `sha256sum -c SHA256SUMS`。哈希用于核对文件内容，发布包没有数字签名。
 
 ### 方式一 · 桌面安装包
 
-1. 下载 [Fremont-CEC-3.9.10-v1.2.0.zip](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/Fremont-CEC-3.9.10-v1.2.0.zip)，完整解压后在 Dolphin 中打开 `desktop/`。保留目录结构，勿在压缩包里直接运行。
+1. 下载 [Fremont-CEC-3.9.10-v1.3.0.zip](https://github.com/chen-coco/fremont-cec/releases/download/v1.3.0/Fremont-CEC-3.9.10-v1.3.0.zip)，完整解压后在 Dolphin 中打开 `desktop/`。保留目录结构，勿在压缩包里直接运行。
 2. 运行 **1-Install.desktop**，按提示输入密码。保存工作，正常重启。
-3. 运行 **2-Status.desktop**。应看到 `1.1.0-fremont-pa3`、CEC 设备已绑定以及“本包 cecd 运行中”。试用期间显示“下次启动 原厂驱动和 cecd”是正常的。
+3. 登录后等待 30–60 秒，再运行 **2-Status.desktop**。应看到 `1.1.0-fremont-pa3`、CEC 设备已绑定以及“本包 cecd 运行中”。试用期间显示“下次启动 原厂驱动和 cecd”是正常的。
 4. 用电视遥控器移动 Steam 菜单，检查松开后能停下。再分别用电视遥控器和机器调音量，确认音响有声。日常使用睡眠的用户也请测试唤醒。
-5. **都正常后**运行 **3-Confirm.desktop** 长期启用。遇到问题直接再重启，或用 **4-Rollback.desktop** 回滚、**5-Uninstall.desktop** 卸载，然后重启。
+5. **都正常后**运行 **3-Confirm.desktop** 长期启用。若菜单和音量持续无响应，先按[电视和 ARC 恢复步骤](#arc-recovery)处理。若决定回退，试用期间不确认并重启机器即可，也可以用 **4-Rollback.desktop** 回滚或 **5-Uninstall.desktop** 卸载，再重启机器。
 
 若桌面阻止启动快捷方式，在已校验的解压目录用下面的命令即可。
 
 ### 方式二 · 单文件离线安装器
 
-单独下载 [install.sh](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/install.sh) 并核对校验值。先检查兼容性，再安装。
+单独下载 [install.sh](https://github.com/chen-coco/fremont-cec/releases/download/v1.3.0/install.sh) 并核对校验值。先检查兼容性，再安装。
 
 ```bash
 sudo bash ./install.sh --lang zh-CN check
@@ -101,7 +101,7 @@ sudo bash ./install.sh --lang zh-CN install
 sudo bash /var/lib/fremont-cec/manage --lang zh-CN status
 ```
 
-按桌面方式第 4 步实测。只有驱动已绑定且本包的 `cecd` 确实在运行时才可确认。确认后下次启动显示“校验后启用补丁”。
+按桌面方式第 4 步实测声音、音量和菜单。确认时会检查驱动绑定、用户服务及链路状态。链路状态不可读或仍处于故障时，无法确认。确认后下次启动显示“校验后启用补丁”。
 
 ```bash
 sudo bash /var/lib/fremont-cec/manage --lang zh-CN confirm
@@ -119,7 +119,7 @@ sudo bash /var/lib/fremont-cec/manage --lang zh-CN confirm
 
 ### 启动时具体做了什么
 
-[开机服务](installer/fremont-cec.service) 在用户登录前执行[管理器](installer/manage.sh)，先消费本次启动请求，再校验并切换驱动。原厂驱动正被占用时跳过切换。只有 pa3 已绑定时，才会在 `/run/systemd/user/cecd.service.d/95-fremont-cec.conf` 指定 `/run/fremont-cec/cecd -e`，对这次启动的用户会话生效。
+[开机服务](installer/fremont-cec.service)在登录前执行[管理器](installer/manage.sh)，先消费本次启动请求，原厂驱动正被占用时跳过切换。pa3 绑定且能读取链路状态后，管理器在 `/run/fremont-cec/` 放置程序，在 `/run/systemd/user/` 创建临时服务配置，启动会话辅助程序、指定 CEC 和音量程序，并让 SteamOS 管理器在 `cecd` 之后启动。
 
 安装文件位于 `/var/lib/fremont-cec/`，服务和启用链接位于 `/etc/systemd/system/`。`/run` 中的程序与覆盖项随重启清除。加载、绑定或运行时配置失败时会尝试恢复原驱动。长期模式只在本次部署成功后才安排下一次。安装器保留 `/usr`、固件、initramfs、用户目录和 Steam 偏好。
 
@@ -127,7 +127,7 @@ sudo bash /var/lib/fremont-cec/manage --lang zh-CN confirm
 
 ## 实机对照与局限
 
-同一台 Fremont、同一份精简版 `cecd`，连接海信电视 HDMI 1 和小米 Sound 2 Max 无线连接器（ARC）。下表是各自观察窗口的结果，每行对应一次启动。
+以下是早期精简版的对照测试。设备为同一台 Fremont、海信电视 HDMI 1 和小米 Sound 2 Max 无线连接器（ARC），每行对应一次启动。
 
 | 组合 | 实际观察 |
 | --- | --- |
@@ -135,9 +135,9 @@ sudo bash /var/lib/fremont-cec/manage --lang zh-CN confirm
 | 原厂驱动 + 同一精简版 | 物理地址正确，随后丢失逻辑地址。轮询电视超时 1 次，地址自轮询超时 14 次，EC 忙 5 次。未发现音响。 |
 | 换回 pa3 + 精简版 | 开始两次地址申请仍失败，驱动提前中止并恢复本机端口。期间重接了小米连接器的 ARC 线，本机也释放端口并重启了 `cecd`，之后刷新了运行时音量绑定。菜单和音量恢复，机器实测 `41 → 37 → 41`。 |
 
-因此本版保留 pa3。仅修改注册参数仍复现过故障，现有对照无法分离 CEC 1.4 和取消厂商 ID 广播各自的作用，也无法证明驱动能独立恢复已卡住的总线。其他设备组合、长期休眠、反复开关电视和彻底断电后的可靠性仍待验证。
+精简版后来仍在开机后回复设备名和发送静音键时超时。加上延迟回复后，两次信号源回复均发送成功，用户确认声音、菜单和音量都正常。期间还重启了电视并调整了 ARC 连接，无法单独判断软件的作用。
 
-实机使用与本包相同的驱动和程序文件，当时通过用户目录的服务覆盖启动 `cecd`。发布安装器改用随重启清除的 `/run` 路径，已完成隔离安装与回滚测试和 systemd 配置检查，尚未以这个封装单独进行整机重启验收。
+实机测试使用用户目录的服务覆盖。发布版还取消了测试中超时的额外启动查询 `4F 85`。安装与回退流程已在隔离环境测试。最终安装包的整机重启和多次隔夜开机仍待验证。
 
 <a id="diagnostics"></a>
 
@@ -153,13 +153,25 @@ sudo journalctl -b -k --no-pager | grep -Ei 'fremont-cec|cros.ec.cec|error writi
 
 - `fremont_link` 是只读快照。第一列是驱动记录的故障次数，第二列是最近观察的链路状态。`0` 尚未验证，`1` 遇到故障，`2` 收到对端消息，`3` 发往电视或音响的定向消息得到确认，`4` 随后收到有效音量报告。状态可能保留，最终请以实际按键和声音为准。
 - `pa3` 对卡住的地址自轮询设置约 520 毫秒保护。连续故障时发送暂停窗口从 10 秒增至 60 秒，收到相关对端消息可提前结束等待。不会伪造地址空闲回应或重放已接受的按键。普通按键和长消息保留内核等待时间。
-- 看到“已配置”但未显示“运行中”，请查看上面的 `DropInPaths`、Steam 的 CEC 开关及 `journalctl --user -b -u cecd.service`。音量可调也需单独测试方向键。若电视和音响同时失联，先回滚并重启，避免连续尝试发包。检查前一次开机日志可将 `-b` 换成 `-b -1`。
+- 看到“已配置”但未显示“运行中”，请查看上面的 `DropInPaths`、Steam 的 CEC 开关及 `journalctl --user -b -u cecd.service`。上次启动的日志可用 `-b -1` 查看。
+
+<a id="arc-recovery"></a>
+
+### HDMI-CEC 持续无响应时怎么恢复
+
+在实测的海信电视和小米 Sound 2 Max 无线连接器上，电视遥控器有时既不能操作 Steam 菜单，也不能调音响音量，即使声音还在。此时 CEC 持续超时，**重启 Steam Machine 或反复重启 `cecd`、音量服务都没用。要重启电视，并重新建立 HDMI ARC 连接。**
+
+1. 保存上面的日志，停止反复探测。保持 Steam Machine 开机，连接机器的 HDMI 线不动。
+2. 在电视系统菜单选择「重启」。等电视开机后，只拔下音响接在电视 ARC/eARC 口的 HDMI 线，等约 10 秒再插回原口。
+3. 切回 Steam 所在的输入，等 30–60 秒。分别确认 Steam 有声、电视遥控能调音响音量、方向键能移动 Steam 菜单。
+
+只有一次超时且操控正常时，无需执行这套操作。若试用后决定回退，仍需按[回退步骤](#install)重启机器以切换软件版本。
 
 <a id="manual"></a>
 
 ## 进阶操作 · 仅在本次启动加载驱动
 
-此操作仅加载 [pa3 模块](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/cros-ec-cec.ko)，不会修改 `cecd` 或启用 CEC 1.4 配置。只想试用完整组合时，请使用[上面的安装器](#install)。
+此操作仅加载 [pa3 模块](https://github.com/chen-coco/fremont-cec/releases/download/v1.3.0/cros-ec-cec.ko)，不会修改 `cecd` 或启用 CEC 1.4 配置。只想试用完整组合时，请使用[上面的安装器](#install)。
 
 请从官方驱动开始，在没有 CEC 客户端占用的维护环境中操作，确保没有已安排的试用或长期启用状态。切换过程中 CEC 会暂时中断。设备正忙或内核不允许未签名模块时，请停止操作。保留现有[模块验签](https://docs.kernel.org/admin-guide/module-signing.html)、内核锁定和 LoadPin 策略。
 
@@ -271,21 +283,23 @@ pahole --version
 
 | 文件 | SHA-256 |
 | --- | --- |
-| [cros-ec-cec.ko](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/cros-ec-cec.ko) | `07ba59e26b29fd42eff334ba527601b9bb282ee770dfb3d9ead35697f8d3e2b6` |
-| [cecd](userspace/cecd.xz) 解压后 | `98f295ee6090a35c0d22741c2074554d8e2da07dc67cdd1d1c3b37584e7bf097` |
+| [cros-ec-cec.ko](https://github.com/chen-coco/fremont-cec/releases/download/v1.3.0/cros-ec-cec.ko) | `07ba59e26b29fd42eff334ba527601b9bb282ee770dfb3d9ead35697f8d3e2b6` |
+| [cecd](userspace/cecd.xz) 解压后 | `a32125514f3ca664f67456f91c1b7847d31ae7519ea2fe87646e8469fa6f104d` |
+| [cec-audio-control](userspace/cec-audio-control.xz) 解压后 | `ecb0bfcb1c898bbdc6034e40e04c5eea85088df9d6e02e156e26a953c755cb7f` |
 | 原厂 `cros-ec-cec.ko.zst` | `025a6de2c062fd46d1901587e258454df303cc5db1e649313f4ee218dd42d024` |
 | 原厂 `/usr/bin/cecd` | `637bf27d4167c540a79fde615faa9cc837bda97fc4cb1440b74ba1e48ae6ac9d` |
 | 原厂 `/usr/bin/cec-audio-control` | `03cdc0c717b40c313eada7534c0657c7645038e28999f63d40edb67204a4c7e9` |
 
-[驱动源码](src/cros-ec-cec.c) 基于 [Linux v7.2.15](https://github.com/gregkh/linux/blob/v7.2.15/drivers/media/cec/platform/cros-ec/cros-ec-cec.c)，沿用 [GPL-2.0-or-later](COPYING)。[离线 cecd 源码包](https://github.com/chen-coco/fremont-cec/releases/download/v1.2.0/Fremont-CEC-cecd-source-v1.2.0.zip) 含 Valve 源码、补丁、锁定依赖、[重建脚本](userspace/rebuild.py) 和[许可声明](userspace/THIRD-PARTY.txt)。对 `linux-cec` 的修改沿用 [LGPL-2.1-or-later](userspace/COPYING.LESSER)。
+[驱动源码](src/cros-ec-cec.c) 基于 [Linux v7.2.15](https://github.com/gregkh/linux/blob/v7.2.15/drivers/media/cec/platform/cros-ec/cros-ec-cec.c)，沿用 [GPL-2.0-or-later](COPYING)。[离线用户态源码包](https://github.com/chen-coco/fremont-cec/releases/download/v1.3.0/Fremont-CEC-userspace-source-v1.3.0.zip) 含 Valve 源码、补丁、锁定依赖、[重建脚本](userspace/rebuild.py) 和[许可声明](userspace/THIRD-PARTY.txt)。CEC 补丁沿用 [LGPL-2.1-or-later](userspace/COPYING.LESSER)，音量程序的修改沿用 [MIT](userspace/COPYING.MIT)。
 
-实测程序构建时通过 `linux-cec` 1,123 项及 `cecd` 89 项测试。以下检查使用普通 Linux 用户、Bash、Python 3.13 以上版本、C 编译器、kmod、xz 和 PyGObject。驱动测试模拟 EC，安装器测试在临时目录模拟驱动和 systemd，桌面检查模拟提权。重新生成离线安装器可执行 `python3 -B installer/build.py`。
+实测程序构建时通过 `linux-cec` 1,124 项、`cecd` 96 项和音量服务 3 项测试。以下检查使用普通 Linux 用户、Bash、Python 3.13 以上版本、C 编译器、kmod、xz 和 PyGObject。驱动测试模拟 EC，安装器测试在临时目录模拟驱动和 systemd，桌面检查模拟提权。重新生成离线安装器可执行 `python3 -B installer/build.py`。
 
 ```bash
 sha256sum -c SHA256SUMS
 python3 -B installer/build.py --check
 testdir=$(mktemp -d)
 cc -std=gnu11 -I src tests/test-guard.c -o "$testdir/test-guard" && "$testdir/test-guard"
+python3 -I -B userspace/test_session.py
 python3 -B tests/installer-test.py
 python3 -B tests/desktop-test.py
 ```

@@ -1,0 +1,212 @@
+--- a/cecd/src/device.rs
++++ b/cecd/src/device.rs
+@@ -31,6 +31,10 @@
+ use crate::uinput::UInputDevice;
+ use crate::{ArcDevice, AsyncDevicePoller};
+ 
++#[path = "fremont.rs"]
++mod fremont;
++use tokio::time::Instant;
++
+ const LOG_ADDR_RETRIES: i32 = 20;
+ const WAKE_TRIES: i32 = 2;
+ const WAKE_DELAY: Duration = Duration::from_millis(1000);
+@@ -49,6 +53,7 @@
+     unicast_channel: UnboundedReceiver<SystemMessage>,
+     connection: Connection,
+     path: OwnedObjectPath,
++    fremont: Option<fremont::Port>,
+     log_addr_try: i32,
+     awaiting_wake: bool,
+     poller: AsyncDevicePoller,
+@@ -104,11 +109,15 @@
+             path = OwnedObjectPath::from(dbus_obj.dbus_path().clone());
+         }
+         let poller = device.lock().await.get_poller().await?;
+-        let connector = system
+-            .lock()
+-            .await
+-            .configure_dev(device.clone(), None)
+-            .await?;
++        let fremont = {
++            let iface = interface.get().await;
++            fremont::Port::detect(path.as_str(), iface.cached_phys_addr, !iface.cached_log_addrs.is_empty())
++        };
++        let connector = if fremont.is_some() {
++            None
++        } else {
++            system.lock().await.configure_dev(device.clone(), None).await?
++        };
+         let mut device_task = DeviceTask {
+             device,
+             system,
+@@ -119,6 +128,7 @@
+             unicast_channel,
+             connection,
+             path,
++            fremont,
+             log_addr_try: LOG_ADDR_RETRIES,
+             awaiting_wake: false,
+             poller,
+@@ -133,13 +143,21 @@
+ 
+     pub async fn run(mut self) -> Result<()> {
+         // On startup, we should try to figure out if there's an audio system attached
+-        self.query_audio_system();
+-        if self.system.lock().await.config.request_active_source {
+-            self.with_logical_address(Box::new(|this| Box::new(this.pending_activate())))
+-                .await;
++        if self.fremont.is_none() {
++            self.query_audio_system();
++            if self.system.lock().await.config.request_active_source {
++                self.with_logical_address(Box::new(|this| Box::new(this.pending_activate())))
++                    .await;
++            }
+         }
+         loop {
++            let deadline = self.fremont.as_ref().and_then(fremont::Port::when);
+             select! {
++                () = fremont::wait(deadline) => {
++                    if let Err(err) = self.fremont_tick().await {
++                        warn!("Fremont: setup deferred: {err}");
++                    }
++                }
+                 status = self.poller.poll(Duration::from_secs(2).try_into().unwrap()) => {
+                     let Ok(status) = status else {
+                         continue
+@@ -203,7 +221,7 @@
+                     .await
+                     .unwrap_or_default()
+                     .into();
+-                let log_addrs = device
++                let log_addrs: Vec<u8> = device
+                     .get_logical_addresses()
+                     .await
+                     .unwrap_or_default()
+@@ -217,6 +235,17 @@
+                     .map_or(-1, Into::<i32>::into);
+                 drop(device);
+ 
++                if let Some(port) = self.fremont.as_mut() {
++                    if port.observe(Instant::now(), phys_addr, !log_addrs.is_empty()) {
++                        // Clear the request while disconnected. Otherwise the kernel
++                        // can poll the instant Hot Plug Detect returns.
++                        let dev = self.device.lock().await;
++                        if !dev.get_physical_address().await?.is_valid() {
++                            dev.clear_logical_addresses().await?;
++                        }
++                    }
++                }
++
+                 let emitter = self.interface.signal_emitter();
+                 let mut iface = self.interface.get_mut().await;
+                 if iface.cached_phys_addr != phys_addr {
+@@ -243,10 +272,27 @@
+                     iface.cached_log_addrs = log_addrs;
+                     if iface.cached_log_addrs.is_empty() {
+                         self.log_addr_try = LOG_ADDR_RETRIES;
++                        if self.fremont.is_some() {
++                            self.audio_log_addr = LogicalAddress::Tv;
++                            if iface.cached_audio_log_addr != 0 {
++                                iface.cached_audio_log_addr = 0;
++                                iface.audio_logical_address_changed(emitter).await?;
++                            }
++                            self.active = false;
++                            if iface.cached_active {
++                                iface.cached_active = false;
++                                iface.active_changed(emitter).await?;
++                            }
++                        }
+                     }
+                     iface.logical_addresses_changed(emitter).await?;
+                     if !iface.cached_log_addrs.is_empty() {
+                         drop(iface);
++                        if let Some(port) = self.fremont.as_mut() {
++                            if !port.queued_wake_is_fresh(Instant::now()) {
++                                self.with_logical_address_queue.clear();
++                            }
++                        }
+                         for cb in self
+                             .with_logical_address_queue
+                             .drain(0..)
+@@ -259,6 +305,9 @@
+                                 warn!("{e}");
+                             }
+                         }
++                        if self.fremont.is_some() {
++                            return Ok(());
++                        }
+                         self.query_audio_system();
+                         if self.system.lock().await.config.request_active_source {
+                             self.with_logical_address(Box::new(|this| {
+@@ -267,7 +316,7 @@
+                             .await;
+                         }
+                     }
+-                } else if log_addrs.is_empty() && phys_addr != 0xFFFF && self.log_addr_try > 0 {
++                } else if self.fremont.is_none() && log_addrs.is_empty() && phys_addr != 0xFFFF && self.log_addr_try > 0 {
+                     info!("Did not get logical address, retrying registration");
+                     self.log_addr_try -= 1;
+                     self.connector = self
+@@ -511,6 +560,10 @@
+                 wake_tv,
+                 from_standby,
+             } => {
++                if let Some(port) = self.fremont.as_mut() {
++                    self.with_logical_address_queue.clear();
++                    port.wake_expiry = Some(Instant::now() + Duration::from_secs(18));
++                }
+                 if from_standby {
+                     let device = self.device.clone();
+                     self.with_logical_address(Box::new(|_| {
+@@ -530,7 +583,7 @@
+                     }))
+                     .await;
+ 
+-                    if self.system.lock().await.config.request_active_source {
++                    if self.fremont.is_none() && self.system.lock().await.config.request_active_source {
+                         self.with_logical_address(Box::new(|this| {
+                             Box::new(this.pending_activate())
+                         }))
+@@ -549,6 +602,9 @@
+                 Ok(())
+             }
+             SystemMessage::Standby { standby_tv, force } => {
++                if self.fremont.is_some() {
++                    self.with_logical_address_queue.clear();
++                }
+                 let device = self.device.lock().await;
+                 let address = device.get_physical_address().await?;
+                 device
+@@ -560,6 +616,10 @@
+                 Ok(())
+             }
+             SystemMessage::ReloadConfig => {
++                if let Some(port) = self.fremont.as_mut() {
++                    port.request(true, Instant::now());
++                    return self.configure_uinput().await;
++                }
+                 self.connector = self
+                     .system
+                     .lock()
+@@ -570,6 +630,10 @@
+                 Ok(())
+             }
+             SystemMessage::ReconfigureConnector(conn_info) => {
++                if let Some(port) = self.fremont.as_mut() {
++                    port.request(false, Instant::now());
++                    return Ok(());
++                }
+                 match conn_info {
+                     ConnectorInfo::DrmConnector { .. } => {
+                         if let Some(connector) = self.connector.as_ref() {
+@@ -615,6 +679,9 @@
+     }
+ 
+     async fn set_active(&mut self, active: bool) -> Result<()> {
++        if let Some(port) = self.fremont.as_mut() {
++            port.source_seen();
++        }
+         if self.active == active {
+             return Ok(());
+         }

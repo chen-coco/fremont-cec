@@ -1,6 +1,6 @@
-# fremont-cec-v1.2
+# fremont-cec-v1.3
 [Unit]
-Description=Fremont HDMI-CEC pa3 and CEC 1.4 (pre-login only)
+Description=Fremont HDMI-CEC pa3, CEC 1.4 and audio recovery (pre-login only)
 After=local-fs.target systemd-udev-trigger.service
 Before=systemd-user-sessions.service display-manager.service
 ConditionPathExists=/var/lib/fremont-cec/armed

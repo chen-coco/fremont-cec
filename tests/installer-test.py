@@ -10,16 +10,21 @@ assert __debug__
 dist = Path(__file__).resolve().parents[1]
 raw = (dist / "install.sh").read_text()
 items = re.findall(r'<<\'PAYLOAD\'[^\n]*\n([A-Za-z0-9+/=\n]+)\nPAYLOAD',raw)
-assert len(items) == 4
-ctrl,service,ko,packed = [base64.b64decode(i) for i in items]
+assert len(items) == 6
+ctrl,service,ko,packed,audio_xz,session = [base64.b64decode(i) for i in items]
 cecd = lzma.decompress(packed)
+audio = lzma.decompress(audio_xz)
+assert audio_xz == (dist/'userspace/cec-audio-control.xz').read_bytes()
+assert session == (dist/'userspace/session.py').read_bytes()
+assert hashlib.sha256(audio).hexdigest() == 'ecb0bfcb1c898bbdc6034e40e04c5eea85088df9d6e02e156e26a953c755cb7f'
 assert packed == (dist/'userspace/cecd.xz').read_bytes()
-assert hashlib.sha256(cecd).hexdigest() == '98f295ee6090a35c0d22741c2074554d8e2da07dc67cdd1d1c3b37584e7bf097'
+assert hashlib.sha256(cecd).hexdigest() == 'a32125514f3ca664f67456f91c1b7847d31ae7519ea2fe87646e8469fa6f104d'
 assert hashlib.sha256(ko).hexdigest() == '07ba59e26b29fd42eff334ba527601b9bb282ee770dfb3d9ead35697f8d3e2b6'
 assert ko == (dist/'cros-ec-cec.ko').read_bytes()
 assert service == (dist/'installer/fremont-cec.service').read_bytes()
 template = (dist/'installer/manage.sh').read_bytes()
-for marker,blob in [(b'__KO_HASH__',ko),(b'__CECD_HASH__',cecd)]:
+for marker,blob in [(b'__KO_HASH__',ko),(b'__CECD_HASH__',cecd),
+                    (b'__AUDIO_HASH__',audio),(b'__SESSION_HASH__',session)]:
     template = template.replace(marker,hashlib.sha256(blob).hexdigest().encode())
 assert ctrl == template + b'\nmain "$@"\n'
 print('PASS offline payload matches source, unit, tested driver and daemon')
@@ -39,7 +44,10 @@ stock = write('usr/lib/modules/'+k+'/kernel/drivers/media/cec/platform/cros-ec/c
 stocksha=hashlib.sha256(stock.read_bytes()).hexdigest()
 components = {'ORIG_CECD':write('usr/bin/cecd','stock daemon'),
               'ORIG_AUDIO':write('usr/bin/cec-audio-control','stock audio'),
-              'ORIG_UNIT':write('usr/lib/systemd/user/cecd.service','stock unit')}
+              'ORIG_UNIT':write('usr/lib/systemd/user/cecd.service','stock unit'),
+              'ORIG_AUDIO_UNIT':write('usr/lib/systemd/user/cec-audio-control.service','stock audio unit'),
+              'ORIG_SOCKET':write('usr/lib/systemd/user/cec-audio-control.socket','stock socket'),
+              'ORIG_MANAGER_UNIT':write('usr/lib/systemd/user/steamos-manager.service','stock manager unit')}
 fingerprints = {key:hashlib.sha256(f.read_bytes()).hexdigest() for key,f in components.items()}
 m=mk('sys/module/cros_ec_cec')
 d=root/'var/lib/fremont-cec'
@@ -47,6 +55,15 @@ runtime=root/'run/fremont-cec'
 profile=root/'run/systemd/user/cecd.service.d/95-fremont-cec.conf'
 process=mk('proc/4321')/'exe'
 process.symlink_to(runtime/'cecd')
+audio_process=mk('proc/4322')/'exe'
+audio_process.symlink_to(runtime/'cec-audio-control')
+helper_process=mk('proc/4323')/'exe'
+helper_process.symlink_to('/usr/bin/python3')
+userunits=root/'run/systemd/user'
+session_unit=userunits/'fremont-cec-session.service'
+audio_profile=userunits/'cec-audio-control.service.d/95-fremont-cec.conf'
+manager_profile=userunits/'steamos-manager.service.d/95-fremont-cec.conf'
+profiles=[profile,session_unit,audio_profile,manager_profile]
 u=root/'etc/systemd/system/fremont-cec.service'
 link=u.parent/'multi-user.target.wants'/u.name
 mk('var/lib')
@@ -54,6 +71,7 @@ mk('etc/systemd/system/multi-user.target.wants')
 mk('run/systemd/system')
 mk('dev').joinpath('cec0').symlink_to('/dev/null')
 device=mk('sys/devices/platform/cros-ec-cec.0/cec0')
+snapshot=write('sys/devices/platform/cros-ec-cec.0/fremont_link','0 0\n')
 mk('sys/devices/platform/cros-ec-cec.0/driver').joinpath('module').symlink_to(m)
 mk('sys/bus/cec/devices').joinpath('cec0').symlink_to(device)
 write('sys/class/dmi/id/sys_vendor','Valve')
@@ -62,9 +80,10 @@ write('proc/sys/kernel/modules_disabled','0')
 write('proc/sys/kernel/random/boot_id','abc')
 token='BB4E55917AAF56D16A06438'
 def original():
-    profile.unlink(missing_ok=True)
+    for p in profiles: p.unlink(missing_ok=True)
     if runtime.exists():
-        (runtime/'cecd').unlink()
+        for file in ('cecd','cec-audio-control','session.py'):
+            (runtime/file).unlink()
         runtime.rmdir()
     m.mkdir(exist_ok=True)
     (m/'version').unlink(missing_ok=True)
@@ -78,8 +97,14 @@ def exe(name,code):
     f=write('bin/'+name,'#!/bin/bash\nset -eu\nprintf "%s %s\\n" "$0" "$*" >>"$T/calls"\n'+code+'\n')
     f.chmod(0o700)
 exe('uname', 'if [[ $1 == -m ]]; then echo x86_64; else echo "$REL"; fi')
-exe('pgrep', '[[ $FAIL != inactive && $1 == -x && $2 == cecd ]] && echo 4321')
+exe('pgrep', '''case "$1" in
+ -x) [[ $FAIL != inactive && $2 == cecd ]] && echo 4321;;
+ -fx) [[ $FAIL != nohelper && $2 == *session* ]] && echo 4323;;
+ -f) [[ $FAIL != idle-audio && $2 == *cec-audio-control* ]] && echo 4322;;
+ *) exit 42;;
+esac''')
 exe('ln','''if [[ $1 == -T && $FAIL == dropin ]]; then exit 1; fi
+if [[ $1 == -T && $FAIL == last-dropin && $3 == */cecd.service.d/* ]]; then exit 1; fi
 exec /usr/bin/ln "$@"''')
 exe('systemctl', '''case "$1" in
  is-active) [[ $FAIL == logged-in ]];;
@@ -132,24 +157,35 @@ def run(arg,fail='',ok=True,rel=k,installed=False,language='C.UTF-8'):
 def installed():
     assert (d/'manage').read_bytes() == ctrl
     assert (d/'cros-ec-cec.ko').read_bytes() == ko and u.read_bytes()==service
-    assert (d/'cecd').read_bytes() == cecd and not runtime.exists() and not profile.exists()
+    assert (d/'cecd').read_bytes() == cecd and not runtime.exists() and not any(p.exists() for p in profiles)
+    assert (d/'cec-audio-control').read_bytes() == audio and (d/'session.py').read_bytes() == session
     assert link.resolve()==u and (d/'armed').read_text().strip()=='trial', (link.resolve(),u,(d/'armed').read_text(),(root/'calls').read_text()[-1000:])
     (d/'manage').write_text(relocate(ctrl.decode()))
 def intact():
     assert stock.read_bytes() == b'test-stock' and (m/'srcversion').read_text().strip()==token
     assert {key:hashlib.sha256(f.read_bytes()).hexdigest() for key,f in components.items()}==fingerprints
-    assert not runtime.exists() and not profile.exists()
+    assert not runtime.exists() and not any(p.exists() for p in profiles)
 def combined():
     assert (runtime/'cecd').read_bytes()==cecd
-    assert profile.read_text()==f'[Service]\nExecStart=\nExecStart={runtime}/cecd -e\n'
-    for p in (runtime, runtime/'cecd', profile.parent, profile.parent.parent,profile):
-        assert p.stat().st_mode & 0o777 == (0o644 if p==profile else 0o755), p
+    assert (runtime/'cec-audio-control').read_bytes()==audio
+    assert (runtime/'session.py').read_bytes()==session
+    assert f'ExecStart={runtime}/cecd -e\n' in profile.read_text()
+    assert 'Wants=fremont-cec-session.service' in profile.read_text()
+    assert 'ExecStopPost=' in profile.read_text()
+    assert f'ExecStart={runtime}/cec-audio-control -d ""' in audio_profile.read_text()
+    assert f'ExecStart=/usr/bin/python3 -I -B {runtime}/session.py' in session_unit.read_text()
+    assert 'PartOf=cecd.service' in session_unit.read_text()
+    assert manager_profile.read_text()=='[Unit]\nAfter=cecd.service\n'
+    for p in (runtime, runtime/'cecd',runtime/'cec-audio-control',profile.parent,userunits):
+        assert p.stat().st_mode & 0o777 == 0o755, p
+    for p in profiles+[runtime/'session.py']:
+        assert p.stat().st_mode & 0o777 == 0o644, p
     assert 'Packaged cecd running' in run('status',installed=True)
 def clean():
     assert not d.exists() and not link.is_symlink() and not u.exists()
 assert 'one boot' in run('--help')
 notices=b'\n'.join((dist/p).read_bytes() for p in
-                   ('COPYING','userspace/COPYING.LESSER','userspace/THIRD-PARTY.txt'))
+                   ('COPYING','userspace/COPYING.LESSER','userspace/COPYING.MIT','userspace/THIRD-PARTY.txt'))
 assert subprocess.check_output(['/usr/bin/bash',dist/'install.sh','licenses'])==notices
 print('PASS offline notices are accessible without sudo')
 assert '试用' in run(['--lang', 'zh-CN', '--help'])
@@ -177,6 +213,10 @@ for path,value in [('sys/kernel/security/lockdown','none [integrity] confidentia
     f.write_text('0')
 clean()
 print('PASS wrong release, DMI, original hash, lockdown, signature, LoadPin and disabled modules')
+extra=mk('sys/bus/cec/devices/cec1')
+assert 'single CEC adapter' in run('install',ok=False)
+extra.rmdir()
+clean()
 for f in components.values():
     saved=f.read_bytes()
     f.write_bytes(b'changed')
@@ -187,7 +227,7 @@ conflict=write('etc/systemd/user/cecd.service.d/10-custom.conf','other')
 run('install',ok=False)
 assert conflict.read_text()=='other'
 conflict.unlink()
-for marker in ('fremont-cec-v1', 'fremont-cec-v0.9', 'fremont-cec-v1.1-custom'):
+for marker in ('fremont-cec-v1', 'fremont-cec-v0.9', 'fremont-cec-v1.1-custom', 'fremont-cec-v1.2'):
     legacy=write('var/lib/fremont-cec/owner',marker)
     assert 'original uninstaller' in run('install',ok=False)
     assert '原版本的卸载方式' in run(['--lang=zh-CN','install'],ok=False)
@@ -235,13 +275,30 @@ write('proc/sys/kernel/random/boot_id','xyz')
 run('confirm',installed=True,ok=False)
 write('proc/sys/kernel/random/boot_id','abc')
 run('confirm',fail='inactive',installed=True,ok=False)
+run('confirm',fail='nohelper',installed=True,ok=False)
+for invalid in ('', 'bad', '1 7', '3 1'):
+    snapshot.write_text(invalid)
+    assert 'link unavailable' in run('confirm',installed=True,ok=False)
+    assert not (d/'armed').exists()
+assert 'restart the TV' in run('status',installed=True)
+assert '重新连接 HDMI ARC' in run(['--lang=zh-CN','status'],installed=True)
+snapshot.write_text('3 4\n')
+assert 'restart the TV' not in run('status',installed=True)
+run('status',fail='idle-audio',installed=True)
+print('PASS latest fault blocks confirmation but historical errors do not')
+audio_process.unlink()
+audio_process.symlink_to(components['ORIG_AUDIO'])
+run('confirm',installed=True,ok=False)
+audio_process.unlink()
+audio_process.symlink_to(runtime/'cec-audio-control')
 process.unlink()
 process.symlink_to(components['ORIG_CECD'])
 run('confirm',installed=True,ok=False)
 assert 'not verified running' in run('status',installed=True)
 process.unlink()
 process.symlink_to(runtime/'cecd')
-for f in (profile, runtime/'cecd', d/'cecd'):
+for f in (*profiles, runtime/'cecd', d/'cecd', runtime/'cec-audio-control', d/'cec-audio-control',
+          runtime/'session.py',d/'session.py'):
     saved=f.read_bytes()
     f.write_bytes(b'changed')
     run('confirm',installed=True,ok=False)
@@ -265,8 +322,9 @@ original()
 run('boot',installed=True)
 intact()
 print('PASS confirmation, persistent boot, rollback and retained files')
-for fail in ('insert','probe','remove','logged-in','busy','upgrade','tamper','daemon','dropin'):
+for fail in ('insert','probe','remove','logged-in','busy','upgrade','tamper','daemon','dropin','last-dropin','no-link'):
     run('trial',installed=True)
+    if fail=='no-link': snapshot.unlink()
     if fail=='busy': (m/'refcnt').write_text('1')
     if fail=='tamper': (d/'cros-ec-cec.ko').write_bytes(b'bad')
     if fail=='daemon': (d/'cecd').write_bytes(b'bad')
@@ -276,6 +334,7 @@ for fail in ('insert','probe','remove','logged-in','busy','upgrade','tamper','da
     original()
     if fail=='tamper': (d/'cros-ec-cec.ko').write_bytes(ko)
     if fail=='daemon': (d/'cecd').write_bytes(cecd)
+    if fail=='no-link': snapshot.write_text('0 0\n')
     print('PASS original kept/restored after',fail)
 run('trial',installed=True)
 run('boot',installed=True)

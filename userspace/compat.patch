@@ -1,0 +1,75 @@
+--- a/linux-cec/src/device.rs
++++ b/linux-cec/src/device.rs
+@@ -47,6 +47,33 @@
+ #[cfg(feature = "async")]
+ pub use crate::async_support::{AsyncDevice, AsyncDevicePoller};
+ 
++fn fremont_playback_profile(addrs: &mut cec_log_addrs) {
++    addrs.cec_version = linux_cec_sys::constants::CEC_OP_CEC_VERSION_1_4;
++    addrs.vendor_id = SysVendorId::default();
++    addrs.all_device_types[0] = 0;
++    addrs.features[0] = [0; 12];
++}
++
++#[cfg(test)]
++#[test]
++fn fremont_only_announces_physical_address_at_registration() {
++    let mut a = cec_log_addrs::default();
++    a.cec_version = linux_cec_sys::constants::CEC_OP_CEC_VERSION_2_0;
++    a.vendor_id = SysVendorId::try_from(0xe0319e_u32).unwrap();
++    a.primary_device_type[0] = 4;
++    a.features[0][0] = 0x50;
++    a.all_device_types[0] = 0x10;
++    a.osd_name[0] = b'S';
++    let old_flags = a.flags.bits();
++    fremont_playback_profile(&mut a);
++    assert_eq!(a.cec_version, 5);
++    assert!(a.vendor_id.is_none());
++    assert_eq!(a.primary_device_type[0], 4);
++    assert_eq!(a.features[0], [0; 12]);
++    assert_eq!(a.osd_name[0], b'S');
++    assert_eq!(a.flags.bits(), old_flags);
++}
++
+ /// An object for interacting with system CEC devices.
+ #[derive(Debug)]
+ pub struct Device {
+@@ -550,6 +577,20 @@
+ 
+         #[cfg(feature = "tracing")]
+         debug!("Attempting to set logical addresses: {log_addrs:?}");
++
++        // Hisense + Xiaomi Sound. The standard 1.4 profile sends just the
++        // physical address on registration. Avoid overlapping the TV's query
++        // about our name with two other automatic feature and vendor reports.
++        if log_addrs == [LogicalAddressType::Playback]
++            && !cfg!(test)
++            && !Path::new("/dev/cec1").exists()
++            && std::fs::read_to_string("/sys/module/cros_ec_cec/version")
++                .is_ok_and(|s| s.trim() == "1.1.0-fremont-pa3")
++            && std::fs::read_to_string("/sys/class/dmi/id/product_name")
++                .is_ok_and(|s| s.trim() == "Fremont")
++        {
++            fremont_playback_profile(&mut self.internal_log_addrs);
++        }
+ 
+         for (index, log_addr) in log_addrs.iter().enumerate() {
+             self.internal_log_addrs.log_addr_type[index] = (*log_addr).into();
+--- a/cecd/src/device.rs
++++ b/cecd/src/device.rs
+@@ -480,6 +480,15 @@
+                 let opcode = envelope.message.opcode();
+                 if let Some(handler) = self.system.get_message_handler(opcode).await {
+                     handler.handle(&self.path, opcode, &envelope).await
++                } else if self.fremont.is_some() && initiator == LogicalAddress::Tv
++                    && matches!(envelope.message, MessageData::Valid(Message::MenuRequest { .. }))
++                {
++                    use linux_cec::operand::{MenuRequestType, MenuState};
++                    let disabled = matches!(envelope.message, MessageData::Valid(
++                        Message::MenuRequest { request_type: MenuRequestType::Deactivate }));
++                    let enabled = self.active && !disabled && self.interface.get().await.uinput.is_some();
++                    let state = if enabled { MenuState::Activated } else { MenuState::Deactivated };
++                    Some((Message::MenuStatus { state }, initiator))
+                 } else {
+                     Some((
+                         Message::FeatureAbort {
